@@ -5,19 +5,22 @@ Rodar (na raiz do projeto, com o venv ativado):
 
     python -m src.dashboard
 
-Depois abrir http://localhost:5000 no navegador. Não precisa do pipeline
+Depois abrir http://localhost:5050 no navegador. Não precisa do pipeline
 (src/main.py) rodando ao mesmo tempo — lê o banco direto, então funciona mesmo
 com o app principal parado (só não vai ter avistamento novo aparecendo).
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
-from datetime import date, datetime, timedelta
+from collections import Counter
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, render_template, request, send_file
 
-from .storage import SightingsStore
+from .storage import SightingsStore, parse_seen_at
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "data" / "sightings.db"
@@ -27,6 +30,17 @@ app = Flask(__name__, template_folder=str(PROJECT_ROOT / "src" / "templates"))
 
 # Intervalo padrão quando a pessoa ainda não escolheu um filtro de data.
 DEFAULT_RANGE_DAYS = 30
+
+# O banco guarda tudo em UTC; o dashboard mostra (e agrupa por dia) no horário
+# da casa. Brasil por padrão; dá pra trocar com TIMEZONE no .env.
+LOCAL_TZ = ZoneInfo(os.getenv("TIMEZONE", "America/Sao_Paulo"))
+
+
+def _local_day_bounds_utc(start: date, end: date) -> tuple[datetime, datetime]:
+    """[início do dia `start`, início do dia seguinte a `end`) no fuso local."""
+    start_local = datetime.combine(start, time.min, tzinfo=LOCAL_TZ)
+    end_local = datetime.combine(end + timedelta(days=1), time.min, tzinfo=LOCAL_TZ)
+    return start_local, end_local
 
 
 def _parse_date(value: str | None) -> date | None:
@@ -85,21 +99,29 @@ def _build_day_bars(by_day: list[tuple[str, int]], start: date, end: date) -> li
 
 @app.route("/")
 def index():
-    today = date.today()
+    today = datetime.now(LOCAL_TZ).date()
     start = _parse_date(request.args.get("start")) or (today - timedelta(days=DEFAULT_RANGE_DAYS - 1))
     end = _parse_date(request.args.get("end")) or today
     if start > end:
         start, end = end, start
 
     store = SightingsStore(DB_PATH)
-    sightings = store.sightings_in_range(start.isoformat(), end.isoformat())
-    by_day = store.counts_by_day(start.isoformat(), end.isoformat())
-    by_species = store.counts_by_species(start.isoformat(), end.isoformat())
-    earliest = store.earliest_sighting_date() or today.isoformat()
+    sightings = store.sightings_between(*_local_day_bounds_utc(start, end))
+    earliest_moment = store.earliest_seen_at()
     store.close()
+    earliest = earliest_moment.astimezone(LOCAL_TZ).date().isoformat() if earliest_moment else today.isoformat()
 
+    day_counter: Counter[str] = Counter()
+    species_counter: Counter[str] = Counter()
     for sighting in sightings:
+        seen_local = parse_seen_at(sighting["seen_at"]).astimezone(LOCAL_TZ)
+        sighting["seen_local"] = seen_local.strftime("%d/%m/%Y %H:%M")
         sighting["image_filename"] = pathlib.Path(sighting["image_path"]).name
+        day_counter[seen_local.date().isoformat()] += 1
+        species_counter[sighting["species_common_name"]] += 1
+
+    by_day = sorted(day_counter.items())
+    by_species = species_counter.most_common()
 
     day_bars = _build_day_bars(by_day, start, end)
 
@@ -115,7 +137,7 @@ def index():
 
     most_recent = None
     if sightings:
-        most_recent = datetime.fromisoformat(sightings[0]["seen_at"]).strftime("%d/%m %H:%M")
+        most_recent = parse_seen_at(sightings[0]["seen_at"]).astimezone(LOCAL_TZ).strftime("%d/%m %H:%M")
 
     presets = [
         {"label": "Hoje", "start": today.isoformat(), "end": today.isoformat()},
@@ -151,7 +173,11 @@ def image(filename: str):
 
 
 def main() -> None:
-    app.run(host="0.0.0.0", port=5050, debug=True)
+    # debug=True liga o debugger interativo do Werkzeug, que permite rodar
+    # código Python pelo navegador. Com host 0.0.0.0 isso fica aberto pra
+    # qualquer aparelho do Wi-Fi, então só liga se pedir explicitamente.
+    debug = os.getenv("DASHBOARD_DEBUG", "").strip().lower() in ("1", "true", "yes", "sim")
+    app.run(host="0.0.0.0", port=5050, debug=debug)
 
 
 if __name__ == "__main__":

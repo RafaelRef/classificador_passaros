@@ -28,6 +28,20 @@ CREATE TABLE IF NOT EXISTS sightings (
 """
 
 
+def _utc_iso(moment: datetime) -> str:
+    # Mesmo formato que add() grava (isoformat com microssegundos e +00:00),
+    # pra comparação de texto no SQLite bater com a ordem cronológica.
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def parse_seen_at(value: str) -> datetime:
+    """seen_at do banco -> datetime com fuso. Linhas antigas sem fuso são tratadas como UTC."""
+    moment = datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
 class SightingsStore:
     def __init__(self, db_path: pathlib.Path):
         self.db_path = db_path
@@ -47,7 +61,7 @@ class SightingsStore:
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                datetime.now(timezone.utc).isoformat(),
+                _utc_iso(datetime.now(timezone.utc)),
                 identification.species_common_name,
                 identification.species_scientific_name,
                 identification.confidence,
@@ -78,51 +92,31 @@ class SightingsStore:
         )
         return cur.fetchall()
 
-    def sightings_in_range(self, start_iso: str, end_iso: str) -> list[dict]:
-        """Avistamentos entre duas datas (inclusivo), mais recentes primeiro. Usado pelo dashboard."""
+    def sightings_between(self, start_utc: datetime, end_utc: datetime) -> list[dict]:
+        """
+        Avistamentos com seen_at em [start_utc, end_utc), mais recentes primeiro.
+
+        Recebe instantes (com fuso) em vez de datas: quem chama converte "o dia
+        tal no horário de Brasília" pros limites em UTC. Filtrar por date(seen_at)
+        direto no SQLite usaria o dia em UTC, e um pássaro visto às 22h de
+        segunda apareceria como terça.
+        """
         self._conn.row_factory = sqlite3.Row
         cur = self._conn.execute(
             """
             SELECT * FROM sightings
-            WHERE date(seen_at) >= date(?) AND date(seen_at) <= date(?)
+            WHERE seen_at >= ? AND seen_at < ?
             ORDER BY seen_at DESC
             """,
-            (start_iso, end_iso),
+            (_utc_iso(start_utc), _utc_iso(end_utc)),
         )
         return [dict(row) for row in cur.fetchall()]
 
-    def counts_by_day(self, start_iso: str, end_iso: str) -> list[tuple[str, int]]:
-        """Quantidade de avistamentos por dia no período. Usado pelo dashboard."""
-        cur = self._conn.execute(
-            """
-            SELECT date(seen_at) AS day, COUNT(*) AS n
-            FROM sightings
-            WHERE date(seen_at) >= date(?) AND date(seen_at) <= date(?)
-            GROUP BY day
-            ORDER BY day ASC
-            """,
-            (start_iso, end_iso),
-        )
-        return [(row[0], row[1]) for row in cur.fetchall()]
-
-    def counts_by_species(self, start_iso: str, end_iso: str) -> list[tuple[str, int]]:
-        """Quantidade de avistamentos por espécie no período, do mais pro menos visto. Usado pelo dashboard."""
-        cur = self._conn.execute(
-            """
-            SELECT species_common_name, COUNT(*) AS n
-            FROM sightings
-            WHERE date(seen_at) >= date(?) AND date(seen_at) <= date(?)
-            GROUP BY species_common_name
-            ORDER BY n DESC
-            """,
-            (start_iso, end_iso),
-        )
-        return [(row[0], row[1]) for row in cur.fetchall()]
-
-    def earliest_sighting_date(self) -> str | None:
-        """Data (YYYY-MM-DD) do avistamento mais antigo, ou None se o banco estiver vazio. Usado pelo dashboard."""
-        cur = self._conn.execute("SELECT MIN(date(seen_at)) FROM sightings")
-        return cur.fetchone()[0]
+    def earliest_seen_at(self) -> datetime | None:
+        """Instante (UTC) do avistamento mais antigo, ou None se o banco estiver vazio."""
+        cur = self._conn.execute("SELECT MIN(seen_at) FROM sightings")
+        value = cur.fetchone()[0]
+        return parse_seen_at(value) if value else None
 
     def close(self) -> None:
         self._conn.close()

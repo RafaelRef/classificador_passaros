@@ -374,7 +374,7 @@
                 {% if s.species_scientific_name %}<div class="species-sci">{{ s.species_scientific_name }}</div>{% endif %}
               </td>
               <td class="confidence">{{ (s.confidence * 100) | round | int }}%</td>
-              <td class="when">{{ s.seen_at[:16].replace("T", " ") }}</td>
+              <td class="when">{{ s.seen_local }}</td>
               <td><span class="source-badge">{{ s.source }}</span></td>
             </tr>
           {% endfor %}

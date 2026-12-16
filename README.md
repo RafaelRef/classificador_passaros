@@ -148,6 +148,19 @@ deep sleep sozinho e volta a dormir sozinho sem movimento. O endpoint
 diagnóstico remoto, caso precise depurar de novo no futuro sem acesso físico à
 placa.
 
+## Rodando sem parar (sem monitor, anti-spam)
+
+- `HEADLESS=true` no `.env` roda sem abrir a janela de preview da câmera, pra
+  deixar o pipeline ligado num servidor ou Raspberry sem tela.
+- `NOTIFY_COOLDOWN_MINUTES` (padrão 10): depois de avisar uma espécie no
+  Telegram, espera esse tempo antes de avisar a mesma espécie de novo. Todo
+  avistamento continua indo pro banco e pro dashboard; só a mensagem espera.
+  `0` desliga.
+- Se um avistamento der erro (internet caiu, iNaturalist ou Telegram fora do
+  ar), o erro aparece no terminal e o app segue pro próximo, sem travar a
+  identificação. Se a fila de avistamentos esperando passar de 20, os novos são
+  descartados até a rede voltar, pra não estourar a memória.
+
 ## Dashboard web
 
 Página somente-leitura que lê direto de `data/sightings.db` — não precisa do
@@ -158,7 +171,8 @@ coletado até agora.
 python -m src.dashboard
 ```
 
-Abre em http://localhost:5050. Mostra avistamentos no período, espécies
+Abre em http://localhost:5050. Horários e agrupamento por dia usam o fuso
+de `TIMEZONE` (padrão `America/Sao_Paulo`); o banco guarda tudo em UTC. Mostra avistamentos no período, espécies
 diferentes, avistamento mais recente, gráfico de avistamentos por dia
 (agrupa por semana/mês automaticamente se o período for muito longo, pra não
 virar um gráfico ilegível), ranking de espécies, e a lista de avistamentos
