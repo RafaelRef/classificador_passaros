@@ -109,6 +109,82 @@ def _crop_with_padding(frame, box: Box, padding: int):
 # spammar o grupo toda vez que um pássaro se mexe na frente da câmera.
 TOKEN_WARNING_COOLDOWN_SECONDS = 600
 
+# Máximo de recortes esperando identificação. Se a rede cair, o worker fica
+# parado esperando timeout e a fila cresceria sem limite (cada item é uma
+# imagem na memória), o que num aparelho pequeno rodando dias seguidos acaba
+# derrubando o processo.
+MAX_PENDING_JOBS = 20
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in ("false", "0", "no", "nao", "não")
+
+
+class _NotifyCooldown:
+    """
+    Evita mandar várias mensagens seguidas sobre a mesma espécie. Um mesmo
+    pássaro que entra e sai do quadro várias vezes em poucos minutos (pulando
+    entre o prato e o galho, por exemplo) vira um avistamento novo a cada volta
+    (ver ABSENCE_TO_RESET_SECONDS); sem isso o grupo da família receberia uma
+    foto a cada volta. Todos os avistamentos continuam sendo salvos no banco
+    (e aparecem no dashboard); só a notificação é que espera.
+    """
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self._last_by_species: dict[str, float] = {}
+
+    def should_notify(self, species: str, now: float) -> bool:
+        if self.seconds <= 0:
+            return True
+        last = self._last_by_species.get(species)
+        return last is None or now - last >= self.seconds
+
+    def mark_notified(self, species: str, now: float) -> None:
+        # Só marca depois que a mensagem saiu de fato: se o Telegram falhar,
+        # o próximo avistamento da espécie tenta notificar de novo.
+        self._last_by_species[species] = now
+
+
+def _process_job(
+    frame,
+    image_path: pathlib.Path,
+    identifier: Identifier,
+    notifier: Notifier,
+    store: SightingsStore,
+    cooldown: _NotifyCooldown,
+) -> None:
+    result = identifier.identify(frame)
+    if result is None:
+        print("[info] movimento detectado, mas não consegui identificar a espécie")
+        return
+
+    write_image(image_path, frame)
+
+    sighting_count = store.count_sightings_of(result.species_common_name) + 1
+    store.add(result, image_path)
+
+    conf_pct = round(result.confidence * 100)
+    print(
+        f"[avistamento] {result.species_common_name} "
+        f"({result.species_scientific_name or 's/ nome científico'}) - confiança: {conf_pct}%"
+    )
+
+    if not cooldown.should_notify(result.species_common_name, time.time()):
+        print(
+            f"[info] {result.species_common_name} já foi notificado há pouco "
+            f"(cooldown de {round(cooldown.seconds / 60)} min) — salvo no banco, sem mandar mensagem"
+        )
+        return
+
+    # Avistamento já está salvo no banco a essa altura: se a notificação
+    # falhar (Telegram fora do ar, sem internet), o dado não se perde.
+    notifier.notify(result, image_path, sighting_count)
+    cooldown.mark_notified(result.species_common_name, time.time())
+
 
 def _identify_worker(
     jobs: queue.Queue,
@@ -117,6 +193,7 @@ def _identify_worker(
     store: SightingsStore,
     telegram_token: str | None,
     telegram_chat_id: str | None,
+    cooldown: _NotifyCooldown,
 ) -> None:
     """
     Roda em thread separada: identificar espécie + salvar + notificar envolve
@@ -124,6 +201,12 @@ def _identify_worker(
     o loop principal, que precisa continuar lendo a câmera e detectando
     movimento o tempo todo, mesmo enquanto o avistamento anterior ainda está
     sendo processado.
+
+    Qualquer erro num avistamento (internet caiu, iNaturalist ou Telegram fora
+    do ar, foto que não salvou) é registrado e o worker segue pro próximo.
+    Antes, uma exceção dessas matava esta thread em silêncio: o loop da câmera
+    continuava rodando e detectando, mas nada mais era identificado, salvo
+    nem notificado até alguém reiniciar o app.
     """
     last_token_warning = 0.0
 
@@ -133,7 +216,7 @@ def _identify_worker(
             return
 
         try:
-            result = identifier.identify(frame)
+            _process_job(frame, image_path, identifier, notifier, store, cooldown)
         except InaturalistTokenExpired:
             print("[aviso] token do iNaturalist expirado ou ausente")
             if telegram_token and telegram_chat_id and (time.time() - last_token_warning) > TOKEN_WARNING_COOLDOWN_SECONDS:
@@ -145,24 +228,8 @@ def _identify_worker(
                     "https://www.inaturalist.org/users/api_token e manda aqui "
                     "assim: /token SEU_TOKEN_AQUI",
                 )
-            continue
-
-        if result is None:
-            print("[info] movimento detectado, mas não consegui identificar a espécie")
-            continue
-
-        write_image(image_path, frame)
-
-        sighting_count = store.count_sightings_of(result.species_common_name) + 1
-        store.add(result, image_path)
-
-        conf_pct = round(result.confidence * 100)
-        print(
-            f"[avistamento] {result.species_common_name} "
-            f"({result.species_scientific_name or 's/ nome científico'}) - confiança: {conf_pct}%"
-        )
-
-        notifier.notify(result, image_path, sighting_count)
+        except Exception as exc:  # noqa: BLE001 — o worker não pode morrer
+            print(f"[erro] falha ao processar avistamento ({type(exc).__name__}: {exc}) — seguindo pro próximo")
 
 
 def main() -> None:
@@ -175,7 +242,9 @@ def main() -> None:
     notify_backend = os.getenv("NOTIFY_BACKEND", "console")
     telegram_token = os.getenv("TELEGRAM_BOT_TOKEN")
     telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    ignore_humans = os.getenv("IGNORE_HUMANS", "true").strip().lower() not in ("false", "0", "no")
+    ignore_humans = _env_flag("IGNORE_HUMANS", default=True)
+    headless = _env_flag("HEADLESS", default=False)
+    notify_cooldown_min = float(os.getenv("NOTIFY_COOLDOWN_MINUTES", "10"))
 
     source = build_source(camera_source, camera_index=camera_index, esp32_cam_url=esp32_cam_url)
     detector = AnimalDetector(ignore_humans=ignore_humans)
@@ -194,17 +263,21 @@ def main() -> None:
         TelegramTokenListener(telegram_token, telegram_chat_id, token_store).start()
         print("[passaros-app] renovação de token via Telegram ativa (manda /token SEU_TOKEN)")
 
-    jobs: queue.Queue = queue.Queue()
+    jobs: queue.Queue = queue.Queue(maxsize=MAX_PENDING_JOBS)
     worker = threading.Thread(
         target=_identify_worker,
-        args=(jobs, identifier, notifier, store, telegram_token, telegram_chat_id),
+        args=(
+            jobs, identifier, notifier, store, telegram_token, telegram_chat_id,
+            _NotifyCooldown(notify_cooldown_min * 60),
+        ),
         daemon=True,
     )
     worker.start()
 
     print(
         f"[passaros-app] iniciado. identify={identify_backend} notify={notify_backend} "
-        f"ignore_humans={ignore_humans}. Ctrl+C para parar."
+        f"ignore_humans={ignore_humans} headless={headless} "
+        f"cooldown_notificacao={notify_cooldown_min:g}min. Ctrl+C para parar."
     )
 
     tracked: list[_TrackedObject] = []
@@ -234,8 +307,17 @@ def main() -> None:
                     tracked.append(_TrackedObject(box=det.box, last_seen=now))
                     crop = _crop_with_padding(frame, det.box, CROP_PADDING)
                     image_path = CAPTURES_DIR / f"{int(now)}_{next_object_id}.jpg"
-                    jobs.put((crop.copy(), image_path))
-                    print(f"[info] objeto novo detectado ({det.class_name}), identificando...")
+                    try:
+                        jobs.put_nowait((crop.copy(), image_path))
+                        print(f"[info] objeto novo detectado ({det.class_name}), identificando...")
+                    except queue.Full:
+                        # Fila cheia = identificação travada (ex: sem internet
+                        # há um tempo). Descarta em vez de acumular frames na
+                        # memória até o processo cair.
+                        print(
+                            f"[aviso] {MAX_PENDING_JOBS} avistamentos ainda esperando identificação "
+                            "(rede lenta ou fora?) — descartando este"
+                        )
 
             # Objetos rastreados que não bateram com nenhuma detecção deste
             # frame por tempo demais: consideramos que foram embora. Uma nova
@@ -250,6 +332,9 @@ def main() -> None:
                 else:
                     still_tracked.append(obj)
             tracked = still_tracked
+
+            if headless:
+                continue
 
             preview = frame.copy()
             for i, det in enumerate(detections):
@@ -269,7 +354,8 @@ def main() -> None:
         print("\n[passaros-app] encerrando...")
     finally:
         source.release()
-        cv2.destroyAllWindows()
+        if not headless:
+            cv2.destroyAllWindows()
         store.close()
 
 
