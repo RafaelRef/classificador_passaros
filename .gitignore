@@ -18,3 +18,6 @@ tests_manual/_tmp/
 
 # peso do modelo YOLO, baixado automaticamente na primeira execução
 *.pt
+
+# Backup binário do firmware gravado na placa (grande, e não é fonte)
+firmware-backup/

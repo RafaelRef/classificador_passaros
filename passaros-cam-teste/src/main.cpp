@@ -4,6 +4,10 @@
 #include "esp_camera.h"
 #include "driver/rtc_io.h"
 #include "wifi_credentials.h"
+#include "inaturalist.h"
+#include "telegram.h"
+#include "token_store.h"
+#include <time.h>
 
 // ===== Mapeamento de pinos - ESP32-CAM AI-Thinker =====
 #define PWDN_GPIO_NUM     32
@@ -288,6 +292,181 @@ void logWakeupReason() {
   }
 }
 
+
+// ===== Compatibilidade com credenciais antigas =====
+// Quem ainda tiver um wifi_credentials.h de uma rede só continua compilando.
+#if !defined(WIFI_SSID_1) && defined(WIFI_SSID)
+#define WIFI_SSID_1     WIFI_SSID
+#define WIFI_PASSWORD_1 WIFI_PASSWORD
+#endif
+#ifndef MODO_AUTONOMO
+#define MODO_AUTONOMO 0
+#endif
+#ifndef CONFIANCA_MINIMA
+#define CONFIANCA_MINIMA 0.55f
+#endif
+#ifndef MINUTOS_ENTRE_AVISOS
+#define MINUTOS_ENTRE_AVISOS 10
+#endif
+
+// Teto por rede. Com duas redes o pior caso é o dobro disso, por isso é bem
+// menor que o WIFI_CONNECT_TIMEOUT_MS de antes, que valia pra tentativa única.
+#define WIFI_TIMEOUT_POR_REDE_MS 8000
+
+struct RedeWifi {
+  const char* ssid;
+  const char* senha;
+};
+
+static const RedeWifi REDES[] = {
+  { WIFI_SSID_1, WIFI_PASSWORD_1 },
+#ifdef WIFI_SSID_2
+  { WIFI_SSID_2, WIFI_PASSWORD_2 },
+#endif
+};
+static const int QUANTAS_REDES = sizeof(REDES) / sizeof(REDES[0]);
+
+bool tentarRede(const RedeWifi& rede) {
+  Serial.printf("[wifi] tentando \"%s\"", rede.ssid);
+  WiFi.begin(rede.ssid, rede.senha);
+  unsigned long inicio = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - inicio > WIFI_TIMEOUT_POR_REDE_MS) {
+      Serial.println(" nao foi");
+      WiFi.disconnect();
+      return false;
+    }
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.printf(" conectou! IP: %s\n", WiFi.localIP().toString().c_str());
+  return true;
+}
+
+// Varre o ar antes de tentar: em Juqueí a rede de São Paulo não existe, e
+// vice-versa. Sem a varredura, todo boot gastaria o timeout inteiro numa rede
+// ausente antes de chegar na certa. A varredura custa ~2s e economiza até 8s
+// de rádio ligado por acordada.
+bool conectarWifi() {
+  WiFi.mode(WIFI_STA);
+  int vistas = WiFi.scanNetworks(/*async=*/false, /*mostrar_ocultas=*/true);
+
+  // 1a passada: só as redes que a varredura enxergou, na ordem do arquivo.
+  for (int i = 0; i < QUANTAS_REDES; i++) {
+    bool porPerto = (vistas <= 0);
+    for (int j = 0; j < vistas && !porPerto; j++) {
+      if (WiFi.SSID(j) == REDES[i].ssid) porPerto = true;
+    }
+    if (porPerto && tentarRede(REDES[i])) {
+      WiFi.scanDelete();
+      return true;
+    }
+  }
+
+  // 2a passada: o que sobrou, caso a varredura tenha falhado ou a rede esteja
+  // oculta e não apareça na lista.
+  if (vistas > 0) {
+    for (int i = 0; i < QUANTAS_REDES; i++) {
+      bool porPerto = false;
+      for (int j = 0; j < vistas && !porPerto; j++) {
+        if (WiFi.SSID(j) == REDES[i].ssid) porPerto = true;
+      }
+      if (!porPerto && tentarRede(REDES[i])) {
+        WiFi.scanDelete();
+        return true;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  return false;
+}
+
+#if MODO_AUTONOMO
+// Sobrevive ao deep sleep (não a uma queda de luz — e tudo bem: depois de
+// faltar energia, voltar a avisar é o comportamento certo).
+RTC_DATA_ATTR int64_t ultimoAvisoEpoch = 0;
+
+String montarLegenda(const inaturalist::Resultado& r) {
+  String legenda = r.nomeComum;
+  if (r.nomeCientifico.length() > 0 && r.nomeCientifico != r.nomeComum) {
+    legenda += " (" + r.nomeCientifico + ")";
+  }
+  legenda += "\nConfianca: " + String((int)roundf(r.confianca * 100)) + "%";
+  if (r.taxonId > 0) {
+    legenda += "\nhttps://www.inaturalist.org/taxa/" + String(r.taxonId);
+  }
+  return legenda;
+}
+
+void pedirTokenNovo() {
+  telegram::enviarMensagem(
+      "O token do iNaturalist venceu, entao parei de identificar.\n\n"
+      "Pega um novo em https://www.inaturalist.org/users/api_token e cola "
+      "aqui no grupo assim:\n\n/token <cole-aqui>");
+  Serial.println("[auto] pedi token novo no Telegram, escutando a resposta...");
+  // Fica escutando um minuto: se voce colar agora, ja volta a funcionar sem
+  // precisar esperar o proximo passaro.
+  telegram::procurarTokenNovo(60);
+}
+
+// O ciclo que roda sem computador nenhum: foto -> iNaturalist -> Telegram.
+void cicloAutonomo() {
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("[auto] a camera nao devolveu quadro");
+    return;
+  }
+  Serial.printf("[auto] quadro de %u bytes, mandando pro iNaturalist\n", fb->len);
+
+  inaturalist::Resultado r = inaturalist::identificar(fb->buf, fb->len);
+
+  if (r.estado == inaturalist::Estado::TOKEN_EXPIRADO ||
+      r.estado == inaturalist::Estado::SEM_TOKEN) {
+    pedirTokenNovo();
+    r = inaturalist::identificar(fb->buf, fb->len);
+  }
+
+  if (r.estado != inaturalist::Estado::OK) {
+    Serial.println("[auto] sem identificacao desta vez");
+    esp_camera_fb_return(fb);
+    return;
+  }
+
+  Serial.printf("[auto] palpite: %s [%s] %.0f%%\n", r.nomeComum.c_str(),
+                r.grupo.c_str(), r.confianca * 100);
+
+  // Aqui o iNaturalist faz o papel que o YOLO fazia no computador: o PIR
+  // dispara com vento, gato e gente, e sem esse filtro tudo isso viraria
+  // mensagem no grupo.
+  if (!r.ehAve()) {
+    Serial.println("[auto] nao e ave, fico quieto");
+    esp_camera_fb_return(fb);
+    return;
+  }
+  if (r.confianca < CONFIANCA_MINIMA) {
+    Serial.println("[auto] confianca baixa demais, fico quieto");
+    esp_camera_fb_return(fb);
+    return;
+  }
+
+  // time() no ESP32 conta pelo relogio RTC, que continua correndo durante o
+  // deep sleep — entao o intervalo entre avisos vale de uma acordada pra outra.
+  const int64_t agora = (int64_t)time(nullptr);
+  const int64_t espera = (int64_t)MINUTOS_ENTRE_AVISOS * 60;
+  if (ultimoAvisoEpoch > 0 && (agora - ultimoAvisoEpoch) < espera) {
+    Serial.println("[auto] avisei faz pouco, segurando pra nao encher o grupo");
+    esp_camera_fb_return(fb);
+    return;
+  }
+
+  if (telegram::enviarFoto(fb->buf, fb->len, montarLegenda(r))) {
+    ultimoAvisoEpoch = agora;
+    Serial.println("[auto] foto e especie enviadas no Telegram");
+  }
+  esp_camera_fb_return(fb);
+}
+#endif  // MODO_AUTONOMO
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -302,20 +481,10 @@ void setup() {
 
   setupCamera();
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.printf("Conectando no Wi-Fi \"%s\"", WIFI_SSID);
-  while (WiFi.status() != WL_CONNECTED) {
-    if (millis() - bootMs > WIFI_CONNECT_TIMEOUT_MS) {
-      Serial.println("\nWiFi não conectou a tempo, voltando a dormir pra economizar bateria.");
-      goToSleep();
-    }
-    delay(500);
-    Serial.print(".");
+  if (!conectarWifi()) {
+    Serial.println("Nenhuma rede conhecida respondeu, voltando a dormir pra economizar bateria.");
+    goToSleep();
   }
-  Serial.println();
-  Serial.print("Conectado! IP: ");
-  Serial.println(WiFi.localIP());
 
   // Sem isso, o Wi-Fi entra em modo de economia de energia e cada captura
   // HTTP fica progressivamente mais lenta até travar.
@@ -328,6 +497,15 @@ void setup() {
   server.on("/keepalive", handleKeepalive);
   server.begin();
   Serial.println("Servidor HTTP no ar. Capture em /capture");
+
+#if MODO_AUTONOMO
+  telegram::configurar(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID);
+  Serial.println("[auto] modo autonomo ligado: identifico e aviso sem computador");
+  // Se acordou por movimento, ja tem bicho na frente da camera agora.
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    cicloAutonomo();
+  }
+#endif
 }
 
 void loop() {
@@ -338,6 +516,11 @@ void loop() {
     lastMotionMs = millis();
     if (!pirEstavaAlto) {
       Serial.println("[pir] movimento detectado!");
+#if MODO_AUTONOMO
+      // Movimento novo enquanto ja estava acordada: vale outra olhada. O
+      // intervalo entre avisos la dentro e que impede virar spam.
+      cicloAutonomo();
+#endif
     }
   } else if (pirEstavaAlto) {
     Serial.println("[pir] movimento parou");

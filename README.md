@@ -164,6 +164,46 @@ abaixo). Os três tempos que mandam no sono são constantes no topo do
 só durante uma sessão ao vivo, `LIVE_GRACE_MS` (20s por ping) com `MAX_LIVE_MS`
 (5min) de teto absoluto.
 
+## Modo autônomo: a placa sozinha, sem computador
+
+Com `MODO_AUTONOMO 1` no `wifi_credentials.h`, o ESP32 faz o ciclo inteiro sem
+nenhum computador no meio:
+
+```
+PIR dispara -> foto -> iNaturalist -> é ave? confiança suficiente?
+                                   -> Telegram com foto + espécie
+```
+
+É o modo pra pendurar no pilar da varanda ligado na tomada. O Python e o
+dashboard não participam.
+
+Pontos que valem saber:
+
+- **O token do iNaturalist não é gravado na placa.** Na primeira vez que ela
+  roda sem token, manda o link no Telegram e fica um minuto escutando; você
+  cola `/token <valor>` no grupo e ela guarda na NVS. Quando o token vence
+  (HTTP 401), ela repete isso sozinha.
+- **A NVS, e não a memória RTC**, guarda o token: a RTC some se faltar luz.
+- **Só `/token` vindo do `TELEGRAM_CHAT_ID` configurado é aceito**, senão
+  qualquer um que achasse o bot poderia trocar a credencial da placa.
+- **O iNaturalist faz o papel do YOLO**: como o PIR dispara com vento, gato e
+  gente, a placa só avisa se o `iconic_taxon_name` vier `Aves` e a confiança
+  passar de `CONFIANCA_MINIMA`.
+- **Os dois modos convivem.** Mesmo com `MODO_AUTONOMO 1`, os endpoints HTTP
+  continuam no ar enquanto a placa está acordada, então o teste de bancada
+  pelo dashboard continua funcionando.
+- **TLS sem validação de cadeia** (`setInsecure()` em `telegram.cpp` e
+  `inaturalist.cpp`). O tráfego vai criptografado, mas não protege contra
+  alguém se passando pelo servidor dentro da rede local. A troca por
+  `setCACert()` está comentada nos dois arquivos; o custo dela é a placa parar
+  sozinha no dia em que o certificado do serviço mudar.
+
+### Duas redes Wi-Fi
+
+O `wifi_credentials.h` aceita duas redes (`WIFI_SSID_1` e `WIFI_SSID_2`). A
+placa varre o ar e tenta primeiro a que está por perto, então dá pra deixar a
+casa da praia e a de casa salvas e não regravar nada ao viajar.
+
 ## Rodando sem parar (sem monitor, anti-spam)
 
 - `HEADLESS=true` no `.env` roda sem abrir a janela de preview da câmera, pra
