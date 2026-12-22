@@ -9,6 +9,7 @@
 #include "token_store.h"
 #include <time.h>
 #include <lwip/dns.h>
+#include "recorte.h"
 // ===== Compatibilidade com credenciais antigas =====
 // Quem ainda tiver um wifi_credentials.h de uma rede só continua compilando.
 #if !defined(WIFI_SSID_1) && defined(WIFI_SSID)
@@ -19,7 +20,7 @@
 #define MODO_AUTONOMO 0
 #endif
 #ifndef CONFIANCA_MINIMA
-#define CONFIANCA_MINIMA 0.55f
+#define CONFIANCA_MINIMA 0.20f
 #endif
 #ifndef MINUTOS_ENTRE_AVISOS
 #define MINUTOS_ENTRE_AVISOS 10
@@ -43,6 +44,18 @@
 // um sensor que dispara sozinho a cada poucos segundos faria a placa torrar a
 // cota da API (que passa a resetar a conexão) e a bateria junto.
 #define SEGUNDOS_ENTRE_IDENTIFICACOES 25
+
+// Intervalo entre o quadro de referência e o que vale. Pássaro quase nunca
+// fica parado — pula, vira a cabeça, abre a asa — e é esse movimento que
+// revela onde ele está no quadro.
+#define MS_ENTRE_QUADROS 250
+
+// Mandar a foto mesmo quando não conseguiu identificar. Ligado de propósito:
+// sem isso não dá pra distinguir "não passou bicho" de "a placa morreu", e foi
+// exatamente essa dúvida que apareceu no teste de bancada.
+#ifndef AVISAR_SEM_IDENTIFICAR
+#define AVISAR_SEM_IDENTIFICAR 1
+#endif
 
 
 // ===== Mapeamento de pinos - ESP32-CAM AI-Thinker =====
@@ -267,8 +280,11 @@ void setupCamera() {
   config.pixel_format = PIXFORMAT_JPEG;
 
   if (psramFound()) {
-    config.frame_size = FRAMESIZE_VGA;
-    config.jpeg_quality = 12;
+    // SVGA e não VGA: o recorte precisa de detalhe pra valer a pena, e um
+    // quadro inteiro em RGB888 (800x600x3 = 1,4 MB) ainda cabe folgado nos
+    // ~3,9 MB de PSRAM livre. Em XGA não caberia com segurança.
+    config.frame_size = FRAMESIZE_SVGA;
+    config.jpeg_quality = 10;
     config.fb_count = 2;
     config.fb_location = CAMERA_FB_IN_PSRAM;
     config.grab_mode = CAMERA_GRAB_LATEST;
@@ -434,19 +450,51 @@ bool despertarFantasma() {
 // Wi-Fi leva de 15 a 20 segundos, e um pássaro não fica 20 segundos parado
 // esperando. Capturando primeiro, a foto sai cerca de 1 segundo depois do PIR
 // disparar, e o JPEG espera na PSRAM enquanto a rede sobe.
+// Cópia do quadro de referência. É cópia porque o driver reaproveita os
+// buffers dele assim que a gente devolve.
+uint8_t* quadroAnterior = nullptr;
+size_t quadroAnteriorTam = 0;
+
+void soltarReferencia() {
+  if (quadroAnterior) free(quadroAnterior);
+  quadroAnterior = nullptr;
+  quadroAnteriorTam = 0;
+}
+
 camera_fb_t* capturarAgora() {
   for (int i = 0; i < QUADROS_DE_AQUECIMENTO; i++) {
     camera_fb_t* descarta = esp_camera_fb_get();
     if (descarta) esp_camera_fb_return(descarta);
     delay(60);
   }
+
+  // Primeiro quadro: só a referência pra comparação. Guarda uma cópia e
+  // devolve o buffer na hora, senão o driver fica sem buffer livre.
+  soltarReferencia();
+  camera_fb_t* ref = esp_camera_fb_get();
+  if (ref) {
+    quadroAnterior = (uint8_t*)heap_caps_malloc(ref->len, MALLOC_CAP_SPIRAM);
+    if (quadroAnterior) {
+      memcpy(quadroAnterior, ref->buf, ref->len);
+      quadroAnteriorTam = ref->len;
+    }
+    esp_camera_fb_return(ref);
+  }
+
+  delay(MS_ENTRE_QUADROS);
+
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("[auto] a câmera não devolveu quadro");
+    soltarReferencia();
     return nullptr;
   }
-  Serial.printf("[auto] quadro de %u bytes guardado (psram livre: %u)\n",
-                fb->len, ESP.getFreePsram());
+  // Os dois tamanhos lado a lado: se vierem iguais, os dois "quadros" são na
+  // verdade o mesmo, e aí a comparação nunca acha nada (era a suspeita do
+  // "0 de 7500" absoluto).
+  Serial.printf("[auto] quadro de %u bytes, %dx%d (referência: %u bytes, psram livre: %u)\n",
+                fb->len, fb->width, fb->height, (unsigned)quadroAnteriorTam,
+                ESP.getFreePsram());
   return fb;
 }
 
@@ -545,6 +593,31 @@ void processarAvistamento(camera_fb_t* fb) {
   }
   ultimaTentativaEpoch = agoraEpoch;
 
+  // Acha o bicho comparando os dois quadros e recorta só ele. Esta é a parte
+  // que faz o papel do YOLO no pipeline em Python: sem ela, a análise do
+  // iNaturalist é gasta numa varanda inteira com um pássaro de 12 pixels no
+  // meio. Se não der certo por qualquer motivo, o quadro inteiro vai do mesmo
+  // jeito — pior, mas funciona.
+  const uint8_t* paraIdentificar = fb->buf;
+  size_t tamParaIdentificar = fb->len;
+  uint8_t* corte = nullptr;
+  size_t corteTam = 0;
+
+  if (quadroAnterior) {
+    recorte::Caixa caixa =
+        recorte::acharMovimento(quadroAnterior, quadroAnteriorTam, fb->buf,
+                                fb->len, fb->width, fb->height);
+    if (caixa.valida && recorte::recortar(fb->buf, fb->len, fb->width,
+                                          fb->height, caixa, &corte, &corteTam)) {
+      Serial.printf("[recorte] bicho em %d,%d de %dx%d (%d pontos mudaram) -> %u bytes\n",
+                    caixa.x, caixa.y, caixa.w, caixa.h, caixa.pixelsMudados,
+                    (unsigned)corteTam);
+      paraIdentificar = corte;
+      tamParaIdentificar = corteTam;
+    }
+  }
+  soltarReferencia();
+
   garantirDNS("api.inaturalist.org");
 
   // A chamada ao iNaturalist tropeça de vez em quando num erro de TLS no meio
@@ -552,7 +625,7 @@ void processarAvistamento(camera_fb_t* fb) {
   // que perder a identificação de um pássaro que já foi fotografado.
   inaturalist::Resultado r;
   for (int tentativa = 1; tentativa <= 2; tentativa++) {
-    r = inaturalist::identificar(fb->buf, fb->len);
+    r = inaturalist::identificar(paraIdentificar, tamParaIdentificar);
     if (r.estado != inaturalist::Estado::FALHA_DE_REDE) break;
     if (tentativa < 2) {
       Serial.println("[inat] falha de rede, tento de novo em 2s");
@@ -563,27 +636,60 @@ void processarAvistamento(camera_fb_t* fb) {
   if (r.estado == inaturalist::Estado::TOKEN_EXPIRADO ||
       r.estado == inaturalist::Estado::SEM_TOKEN) {
     pedirTokenNovo();
-    r = inaturalist::identificar(fb->buf, fb->len);
+    r = inaturalist::identificar(paraIdentificar, tamParaIdentificar);
+  }
+
+  // Daqui pra frente só o quadro inteiro importa: ele é o que vai pro Telegram,
+  // porque você quer ver a cena, não um retângulo sem contexto.
+  if (corte) {
+    free(corte);
+    corte = nullptr;
+    paraIdentificar = nullptr;
   }
 
   // Mesmo sem conseguir identificar, a foto vale: é ela que te diz o que a
   // câmera viu e por que o palpite não veio.
+  // A ordem desta decisão já esteve errada e vale explicar por quê.
+  //
+  // Antes eu checava "é ave?" ANTES de olhar a confiança, então um palpite de
+  // "Ser Humano com 2%" virava "é um humano identificado, fica quieto". Mas 2%
+  // não identifica coisa nenhuma — isso é "não sei", e não sei é outro caso.
+  //
+  // Agora: só confio no palpite se ele passar da confiança mínima. Se passar e
+  // não for ave, aí sim fico quieto (na varanda passa gente e gato, e ninguém
+  // quer foto disso). Se não passar, mando a foto dizendo que não soube — é o
+  // que o firmware antigo fazia, e o Rafael sentiu falta na hora: sem isso, não
+  // dá pra distinguir "não passou bicho" de "a placa morreu".
   bool avisar = false;
   String legenda;
+
+  const bool confiavel =
+      r.estado == inaturalist::Estado::OK && r.confianca >= CONFIANCA_MINIMA;
 
   if (r.estado == inaturalist::Estado::OK) {
     Serial.printf("[auto] palpite: %s [%s] %.0f%%\n", r.nomeComum.c_str(),
                   r.grupo.c_str(), r.confianca * 100);
-    if (!r.ehAve()) {
-      Serial.println("[auto] não é ave, fico quieto");
-    } else if (r.confianca < CONFIANCA_MINIMA) {
-      Serial.println("[auto] confiança baixa demais, fico quieto");
-    } else {
-      avisar = true;
-      legenda = montarLegenda(r);
-    }
+  }
+
+  if (confiavel && r.ehAve()) {
+    avisar = true;
+    legenda = montarLegenda(r);
+  } else if (confiavel) {
+    Serial.printf("[auto] é %s e não é ave, fico quieto\n", r.nomeComum.c_str());
   } else {
-    Serial.println("[auto] sem identificação desta vez");
+#if AVISAR_SEM_IDENTIFICAR
+    avisar = true;
+    legenda = "Movimento detectado, mas não soube dizer a espécie.";
+    if (r.estado == inaturalist::Estado::OK) {
+      legenda += "\nPalpite fraco: " + r.nomeComum + " (" +
+                 String((int)roundf(r.confianca * 100)) + "%)";
+    }
+    String h = horarioAgora();
+    if (h.length()) legenda += "\nHorario: " + h;
+    legenda += "\n— direto da camera 🪶";
+#else
+    Serial.println("[auto] não soube dizer e estou configurado pra ficar quieto");
+#endif
   }
 
   if (!avisar) return;
@@ -602,6 +708,25 @@ void processarAvistamento(camera_fb_t* fb) {
     ultimoAvisoEpoch = agora;
     Serial.println("[auto] foto e espécie enviadas no Telegram");
   }
+}
+
+// Dispara um ciclo autônomo inteiro na hora, sem depender de movimento.
+//
+// Nasceu de uma dor concreta de bancada: pra testar qualquer coisa era preciso
+// passar a mão na frente do PIR e torcer. Com isto dá pra abrir no navegador e
+// ver o ciclo rodar. Na varanda serve pra confirmar que a placa ainda
+// identifica, sem ter que esperar passar bicho.
+void handleTestar() {
+  Serial.println("[teste] ciclo disparado pelo navegador");
+  camera_fb_t* fb = capturarAgora();
+  if (!fb) {
+    server.send(500, "text/plain", "a camera nao devolveu quadro");
+    return;
+  }
+  processarAvistamento(fb);
+  esp_camera_fb_return(fb);
+  server.send(200, "text/plain",
+              "ciclo rodado. Veja a serial pro recorte e o Telegram pro aviso.\n");
 }
 #endif  // MODO_AUTONOMO
 
@@ -682,8 +807,21 @@ void setup() {
   server.on("/pir", handlePir);
   server.on("/status", handleStatus);
   server.on("/keepalive", handleKeepalive);
+#if MODO_AUTONOMO
+  server.on("/testar", handleTestar);
+#endif
   server.begin();
-  Serial.println("Servidor HTTP no ar. Capture em /capture");
+
+  // O cronômetro de dormir reinicia AQUI, e não no boot.
+  //
+  // Contando do boot, ligar o Wi-Fi (até 15s) mais sincronizar a hora já
+  // consumiam os 10 segundos inteiros, e a placa dormia no mesmo segundo em
+  // que o servidor subia — visto na serial. Na prática o dashboard nunca
+  // conseguia falar com ela, e depois de um avistamento (que leva uns 25s de
+  // API) era pior ainda. O prazo só faz sentido a partir do momento em que ela
+  // está de fato atendendo.
+  lastMotionMs = millis();
+  Serial.println("Servidor HTTP no ar. Capture em /capture, ciclo de teste em /testar");
 }
 
 void loop() {

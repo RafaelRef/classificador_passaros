@@ -2,6 +2,7 @@
 #include "token_store.h"
 
 #include <ArduinoJson.h>
+#include <esp_heap_caps.h>
 #include <WiFiClientSecure.h>
 
 namespace {
@@ -31,60 +32,101 @@ int lerStatus(WiFiClientSecure& cliente) {
   return linha.substring(primeiroEspaco + 1, primeiroEspaco + 4).toInt();
 }
 
-// Desfaz o "chunked transfer encoding": a resposta vem em pedaços, cada um
-// precedido do seu tamanho em hexadecimal. Sem desfazer, esses números entram
-// no meio do JSON e o parser quebra.
-String desfazerChunked(const String& bruto) {
-  String saida;
-  int i = 0;
-  while (i < (int)bruto.length()) {
-    int fimLinha = bruto.indexOf('\n', i);
-    if (fimLinha < 0) break;
-    String cabeca = bruto.substring(i, fimLinha);
-    cabeca.trim();
-    int ponto = cabeca.indexOf(';');          // extensões de chunk, raras
-    if (ponto >= 0) cabeca = cabeca.substring(0, ponto);
-    long tamanho = strtol(cabeca.c_str(), nullptr, 16);
-    if (tamanho <= 0) break;                  // chunk 0 = fim
-    i = fimLinha + 1;
-    if (i + tamanho > (int)bruto.length()) tamanho = bruto.length() - i;
-    saida += bruto.substring(i, i + tamanho);
-    i += tamanho + 2;                         // pula o CRLF do fim do chunk
-  }
-  return saida.length() ? saida : bruto;
-}
-
-String lerCorpo(WiFiClientSecure& cliente, uint32_t timeoutMs) {
+// Lê o corpo da resposta num buffer da PSRAM.
+//
+// Aqui morava um bug traiçoeiro. Isto montava uma String, e a resposta do
+// iNaturalist tem uns 130 KB. A String do Arduino vive na RAM interna, onde
+// sobram pouco mais de 180 KB, e pra crescer ela precisa alocar o DOBRO do
+// tamanho atual em bloco contíguo. Ao chegar nos 90 KB o pedido de 180 KB
+// falhava — e o operador += do Arduino não reclama quando isso acontece: ele
+// simplesmente para de concatenar, em silêncio.
+//
+// O sintoma era um JSON cortado em exatos 90486 bytes, duas vezes seguidas, e
+// um "IncompleteInput" que parecia erro de rede e não era. Diagnosticado só
+// depois que passei a registrar o código HTTP e o tamanho da resposta: HTTP
+// 200 com o mesmo número de bytes nas duas tentativas não é rede, é limite
+// nosso. A placa tem 3,9 MB de PSRAM parados ao lado.
+//
+// Quem chama é dono do buffer e precisa chamar free() nele.
+char* lerCorpoPsram(WiFiClientSecure& cliente, uint32_t timeoutMs, size_t* tamanho) {
+  *tamanho = 0;
   uint32_t limite = millis() + timeoutMs;
   bool chunked = false;
 
-  // Cabeçalhos terminam na primeira linha em branco.
   while (millis() < limite) {
     String linha = cliente.readStringUntil('\n');
     String l = linha; l.trim();
-    if (l.length() == 0) break;
+    if (l.length() == 0) break;                 // fim dos cabeçalhos
     l.toLowerCase();
     if (l.startsWith("transfer-encoding:") && l.indexOf("chunked") >= 0) chunked = true;
     if (!cliente.connected() && !cliente.available()) break;
   }
 
-  // Só para quando a conexão fechou E o buffer esvaziou. A versão anterior
-  // parava assim que connected() virava false, mesmo com bytes ainda no
-  // buffer — era isso que truncava a resposta do iNaturalist e virava
-  // "JSON da resposta veio quebrado: IncompleteInput".
-  String corpo;
+  size_t capacidade = 32 * 1024;
+  char* buf = (char*)heap_caps_malloc(capacidade, MALLOC_CAP_SPIRAM);
+  if (!buf) {
+    Serial.println("[inat] sem PSRAM pra guardar a resposta");
+    return nullptr;
+  }
+  size_t usado = 0;
+
   while (millis() < limite) {
     bool leuAlgo = false;
     while (cliente.available()) {
-      corpo += (char)cliente.read();
+      if (usado + 1 >= capacidade) {
+        const size_t nova = capacidade * 2;
+        if (nova > 1024 * 1024) {               // teto de sanidade
+          Serial.println("[inat] resposta grande demais, cortando");
+          goto fim;
+        }
+        char* maior = (char*)heap_caps_realloc(buf, nova, MALLOC_CAP_SPIRAM);
+        if (!maior) {
+          Serial.println("[inat] não consegui crescer o buffer");
+          goto fim;
+        }
+        buf = maior;
+        capacidade = nova;
+      }
+      buf[usado++] = (char)cliente.read();
       leuAlgo = true;
     }
+    // Só para quando a conexão fechou E o buffer esvaziou: parar antes disso
+    // trunca a resposta.
     if (!cliente.connected() && !cliente.available()) break;
     if (!leuAlgo) delay(5);
   }
 
-  if (chunked) corpo = desfazerChunked(corpo);
-  return corpo;
+fim:
+  buf[usado] = '\0';
+
+  // Desfaz o "chunked transfer encoding" no próprio buffer: cada pedaço vem
+  // precedido do seu tamanho em hexadecimal, e esses números no meio do JSON
+  // quebram o parser.
+  if (chunked) {
+    size_t leitura = 0, escrita = 0;
+    while (leitura < usado) {
+      size_t fimLinha = leitura;
+      while (fimLinha < usado && buf[fimLinha] != '\n') fimLinha++;
+      if (fimLinha >= usado) break;
+      buf[fimLinha] = '\0';
+      const long pedaco = strtol(buf + leitura, nullptr, 16);
+      buf[fimLinha] = '\n';
+      if (pedaco <= 0) break;                   // pedaço 0 = fim
+      leitura = fimLinha + 1;
+      size_t quanto = (size_t)pedaco;
+      if (leitura + quanto > usado) quanto = usado - leitura;
+      memmove(buf + escrita, buf + leitura, quanto);
+      escrita += quanto;
+      leitura += quanto + 2;                    // pula o CRLF do fim do pedaço
+    }
+    if (escrita > 0) {
+      usado = escrita;
+      buf[usado] = '\0';
+    }
+  }
+
+  *tamanho = usado;
+  return buf;
 }
 
 }  // namespace
@@ -92,6 +134,7 @@ String lerCorpo(WiFiClientSecure& cliente, uint32_t timeoutMs) {
 namespace inaturalist {
 
 Resultado identificar(const uint8_t* jpeg, size_t tamanho) {
+  const uint32_t comecou = millis();
   Resultado r;
 
   const String token = token_store::ler();
@@ -158,8 +201,15 @@ Resultado identificar(const uint8_t* jpeg, size_t tamanho) {
     return r;
   }
 
-  String corpo = lerCorpo(cliente, 25000);
+  size_t corpoTam = 0;
+  char* corpo = lerCorpoPsram(cliente, 25000, &corpoTam);
   cliente.stop();
+  Serial.printf("[inat] HTTP %d, resposta de %u bytes em %lums\n", status,
+                (unsigned)corpoTam, (unsigned long)(millis() - comecou));
+  if (!corpo) {
+    r.estado = Estado::FALHA_DE_REDE;
+    return r;
+  }
 
   // Só o primeiro palpite interessa, e só alguns campos dele.
   JsonDocument filtro;
@@ -171,7 +221,9 @@ Resultado identificar(const uint8_t* jpeg, size_t tamanho) {
   ftaxon["taxon"]["id"] = true;
 
   JsonDocument doc;
-  DeserializationError erro = deserializeJson(doc, corpo, DeserializationOption::Filter(filtro));
+  DeserializationError erro =
+      deserializeJson(doc, corpo, corpoTam, DeserializationOption::Filter(filtro));
+  free(corpo);
   if (erro) {
     Serial.printf("[inat] JSON da resposta veio quebrado: %s\n", erro.c_str());
     r.estado = Estado::FALHA_DE_REDE;
@@ -180,6 +232,10 @@ Resultado identificar(const uint8_t* jpeg, size_t tamanho) {
 
   JsonArray resultados = doc["results"].as<JsonArray>();
   if (resultados.isNull() || resultados.size() == 0) {
+    // Não é erro: o serviço recebeu a imagem, olhou e preferiu não chutar.
+    // Quase sempre quer dizer que não havia bicho reconhecível no quadro —
+    // escuro demais, longe demais, ou sem assunto nenhum.
+    Serial.println("[inat] a imagem chegou, mas nenhum táxon foi sugerido");
     r.estado = Estado::SEM_RESULTADO;
     return r;
   }
