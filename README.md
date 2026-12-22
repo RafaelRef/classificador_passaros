@@ -170,14 +170,38 @@ Com `MODO_AUTONOMO 1` no `wifi_credentials.h`, o ESP32 faz o ciclo inteiro sem
 nenhum computador no meio:
 
 ```
-PIR dispara -> foto -> iNaturalist -> é ave? confiança suficiente?
-                                   -> Telegram com foto + espécie
+PIR dispara -> foto (~1,6s) -> liga o Wi-Fi -> iNaturalist -> é ave?
+                                            -> Telegram com foto + espécie
 ```
 
 É o modo pra pendurar no pilar da varanda ligado na tomada. O Python e o
 dashboard não participam.
 
+**A ordem acima não é detalhe, é o projeto.** A primeira versão ligava o Wi-Fi
+antes de fotografar, e entre o PIR disparar e a foto sair passavam uns 20
+segundos. Nenhum pássaro fica 20 segundos parado esperando: a foto saía do
+lugar onde o bicho esteve. Agora a captura vem primeiro e o JPEG espera na
+PSRAM enquanto a rede sobe — medido na placa, 1633 ms do boot até a foto.
+
 Pontos que valem saber:
+
+- **Três quadros são descartados antes do que vale.** O primeiro quadro depois
+  do boot sai escuro porque o sensor ainda está ajustando exposição. Na prática
+  a foto passou de 9,7 KB para 20-22 KB, e foi o que fez o iNaturalist sair de
+  "nenhum táxon sugerido" para identificar de verdade.
+- **Dois freios diferentes, não confundir.** `MINUTOS_ENTRE_AVISOS` segura o
+  *envio* pro Telegram, pra não encher o grupo. `SEGUNDOS_ENTRE_IDENTIFICACOES`
+  (25s) segura a *chamada da API*, e é o que protege a cota quando o PIR fica
+  nervoso — no teste de bancada ele disparou sozinho a cada 13 segundos e o
+  iNaturalist passou a resetar a conexão.
+- **O filtro de despertar fantasma só avisa, não bloqueia.** Ele registra
+  quando o pino do PIR já está baixo no boot, mas a foto sai do mesmo jeito:
+  perder um pássaro é muito pior do que gastar uma foto à toa, ainda mais com a
+  placa na tomada. Numa versão a bateria vale reconsiderar.
+- **`rtc_gpio_deinit()` no boot é obrigatório.** O `goToSleep()` arma o pino do
+  PIR em modo RTC com pulldown pra poder acordar por ext0, e ele continua assim
+  depois de acordar. Sem devolver o pino pro modo normal, `digitalRead()` lê o
+  próprio pulldown em vez do sensor, e todo despertar parece fantasma.
 
 - **O token do iNaturalist não é gravado na placa.** Na primeira vez que ela
   roda sem token, manda o link no Telegram e fica um minuto escutando; você
