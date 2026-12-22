@@ -26,6 +26,7 @@ bool enviarFoto(const uint8_t* jpeg, size_t tamanho, const String& legenda);
 struct Comandos {
   bool tokenNovo = false;   // chegou "/token <valor>"
   bool pediuFoto = false;   // chegou "/foto"
+  bool pediuResumo = false; // chegou "/resumo"
 };
 
 // Lê o grupo e devolve o que foi pedido. Só obedece mensagens vindas do

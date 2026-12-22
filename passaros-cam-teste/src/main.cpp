@@ -10,6 +10,7 @@
 #include <time.h>
 #include <lwip/dns.h>
 #include "recorte.h"
+#include "resumo.h"
 #include "servidor.h"
 // ===== Compatibilidade com credenciais antigas =====
 // Quem ainda tiver um wifi_credentials.h de uma rede só continua compilando.
@@ -818,6 +819,7 @@ void processarAvistamento(camera_fb_t* fb, bool forcado) {
     ultimoAvisoEpoch = agora;
     if (confiavel && r.ehAve()) {
       ultimaEspecieId = r.taxonId;
+      resumo::registrar(r.taxonId, r.nomeComum);
       // Arquiva no site DEPOIS do Telegram: o aviso no celular não espera o
       // histórico. Se falhar, perdeu-se um registro, não o aviso.
       servidor::enviar(fb->buf, fb->len, r.nomeComum, r.nomeCientifico, r.confianca);
@@ -919,6 +921,10 @@ void setup() {
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
     garantirDNS("api.telegram.org");
     const telegram::Comandos pedidos = telegram::procurarComandos(0);
+    if (pedidos.pediuResumo) {
+      Serial.println("[telegram] pediram /resumo no grupo");
+      telegram::enviarMensagem(resumo::montar());
+    }
     if (pedidos.pediuFoto) {
       Serial.println("[telegram] pediram /foto no grupo");
       camera_fb_t* sobDemanda = capturarAgora();
@@ -1001,7 +1007,12 @@ void loop() {
   static unsigned long ultimaOlhadaMs = 0;
   if (millis() - ultimaOlhadaMs > 15000UL) {
     ultimaOlhadaMs = millis();
-    if (telegram::procurarComandos(0).pediuFoto) {
+    const telegram::Comandos pedidosAcordada = telegram::procurarComandos(0);
+    if (pedidosAcordada.pediuResumo) {
+      Serial.println("[telegram] pediram /resumo (estava acordada)");
+      telegram::enviarMensagem(resumo::montar());
+    }
+    if (pedidosAcordada.pediuFoto) {
       Serial.println("[telegram] pediram /foto (estava acordada)");
       camera_fb_t* sobDemanda = capturarAgora();
       if (sobDemanda) {
