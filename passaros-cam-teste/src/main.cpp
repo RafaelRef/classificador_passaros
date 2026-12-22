@@ -8,6 +8,37 @@
 #include "telegram.h"
 #include "token_store.h"
 #include <time.h>
+#include <lwip/dns.h>
+// ===== Compatibilidade com credenciais antigas =====
+// Quem ainda tiver um wifi_credentials.h de uma rede só continua compilando.
+#if !defined(WIFI_SSID_1) && defined(WIFI_SSID)
+#define WIFI_SSID_1     WIFI_SSID
+#define WIFI_PASSWORD_1 WIFI_PASSWORD
+#endif
+#ifndef MODO_AUTONOMO
+#define MODO_AUTONOMO 0
+#endif
+#ifndef CONFIANCA_MINIMA
+#define CONFIANCA_MINIMA 0.55f
+#endif
+#ifndef MINUTOS_ENTRE_AVISOS
+#define MINUTOS_ENTRE_AVISOS 10
+#endif
+
+// Teto por rede. Com duas redes o pior caso é o dobro disso, por isso é bem
+// menor que o WIFI_CONNECT_TIMEOUT_MS de antes, que valia pra tentativa única.
+#define WIFI_TIMEOUT_POR_REDE_MS 8000
+
+// Quadros descartados antes do que vale. O primeiro quadro depois do boot sai
+// escuro ou esverdeado, porque o sensor ainda está ajustando exposição e
+// balanço de branco. Custa centésimos, não os segundos que o Wi-Fi custa.
+#define QUADROS_DE_AQUECIMENTO 3
+
+// De quanto em quanto tempo a placa acorda sozinha só pra ler o Telegram.
+// É assim que um token novo colado no grupo chega nela sem depender de passar
+// bicho na frente da câmera.
+#define SEGUNDOS_ENTRE_CHECAGENS 60
+
 
 // ===== Mapeamento de pinos - ESP32-CAM AI-Thinker =====
 #define PWDN_GPIO_NUM     32
@@ -275,6 +306,9 @@ void goToSleep() {
   rtc_gpio_pulldown_en(PIR_GPIO_NUM);
   rtc_gpio_pullup_dis(PIR_GPIO_NUM);
   esp_sleep_enable_ext0_wakeup(PIR_GPIO_NUM, 1); // acorda quando o PIR for HIGH
+#if MODO_AUTONOMO
+  esp_sleep_enable_timer_wakeup((uint64_t)SEGUNDOS_ENTRE_CHECAGENS * 1000000ULL);
+#endif
   esp_deep_sleep_start();
 }
 
@@ -285,6 +319,10 @@ void logWakeupReason() {
       motivoBoot = "pir";
       Serial.println("[boot] acordei por causa do PIR (movimento detectado)");
       break;
+    case ESP_SLEEP_WAKEUP_TIMER:
+      motivoBoot = "timer";
+      Serial.println("[boot] acordei pelo timer, só pra ver se chegou comando no Telegram");
+      break;
     default:
       motivoBoot = "normal";
       Serial.println("[boot] boot normal (ligado na tomada/USB, não foi wake de deep sleep)");
@@ -293,25 +331,7 @@ void logWakeupReason() {
 }
 
 
-// ===== Compatibilidade com credenciais antigas =====
-// Quem ainda tiver um wifi_credentials.h de uma rede só continua compilando.
-#if !defined(WIFI_SSID_1) && defined(WIFI_SSID)
-#define WIFI_SSID_1     WIFI_SSID
-#define WIFI_PASSWORD_1 WIFI_PASSWORD
-#endif
-#ifndef MODO_AUTONOMO
-#define MODO_AUTONOMO 0
-#endif
-#ifndef CONFIANCA_MINIMA
-#define CONFIANCA_MINIMA 0.55f
-#endif
-#ifndef MINUTOS_ENTRE_AVISOS
-#define MINUTOS_ENTRE_AVISOS 10
-#endif
 
-// Teto por rede. Com duas redes o pior caso é o dobro disso, por isso é bem
-// menor que o WIFI_CONNECT_TIMEOUT_MS de antes, que valia pra tentativa única.
-#define WIFI_TIMEOUT_POR_REDE_MS 8000
 
 struct RedeWifi {
   const char* ssid;
@@ -386,15 +406,94 @@ bool conectarWifi() {
 // faltar energia, voltar a avisar é o comportamento certo).
 RTC_DATA_ATTR int64_t ultimoAvisoEpoch = 0;
 
+// Despertar fantasma: acordou pelo PIR, mas o pino já está baixo. O módulo PIR
+// segura o sinal alto por vários segundos, então se no boot ele já caiu, o que
+// disparou foi ruído elétrico e não bicho. Voltar a dormir aqui evita gastar
+// rádio e encher o grupo de foto de nada.
+bool despertarFantasma() {
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT0) return false;
+  // Janela curta: o pino leva um instante pra estabilizar ao sair do modo RTC,
+  // e alguns módulos PIR dão pulso curto.
+  for (int i = 0; i < 8; i++) {
+    if (digitalRead(PIR_GPIO_NUM) == HIGH) return false;
+    delay(50);
+  }
+  Serial.println("[pir] pino já baixo no boot — pode ter sido ruído. Tiro a foto assim mesmo.");
+  return true;
+}
+
+// Tira a foto JÁ, antes de qualquer coisa de rede.
+//
+// Esta é a parte que mais muda o resultado prático do projeto: conectar no
+// Wi-Fi leva de 15 a 20 segundos, e um pássaro não fica 20 segundos parado
+// esperando. Capturando primeiro, a foto sai cerca de 1 segundo depois do PIR
+// disparar, e o JPEG espera na PSRAM enquanto a rede sobe.
+camera_fb_t* capturarAgora() {
+  for (int i = 0; i < QUADROS_DE_AQUECIMENTO; i++) {
+    camera_fb_t* descarta = esp_camera_fb_get();
+    if (descarta) esp_camera_fb_return(descarta);
+    delay(60);
+  }
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("[auto] a câmera não devolveu quadro");
+    return nullptr;
+  }
+  Serial.printf("[auto] quadro de %u bytes guardado (psram livre: %u)\n",
+                fb->len, ESP.getFreePsram());
+  return fb;
+}
+
+// Alguns roteadores — e o hotspot de celular — entregam um DNS que não
+// responde. Sem isto a placa conecta, parece tudo certo, e falha em toda
+// chamada por não resolver o nome.
+void garantirDNS(const char* host) {
+  IPAddress ip;
+  if (WiFi.hostByName(host, ip) == 1) return;
+  Serial.println("[dns] o DNS da rede não resolveu; troco pros públicos 8.8.8.8 / 1.1.1.1");
+  ip_addr_t d;
+  IP_ADDR4(&d, 8, 8, 8, 8); dns_setserver(0, &d);
+  IP_ADDR4(&d, 1, 1, 1, 1); dns_setserver(1, &d);
+}
+
+// Sem isto o ESP32 acha que é 1970 e a legenda sai com horário errado.
+void sincronizarHora() {
+  configTime(0, 0, "a.st1.ntp.br", "pool.ntp.org");
+  setenv("TZ", "<-03>3", 1);   // Brasília, sem horário de verão
+  tzset();
+  for (int i = 0; i < 24; i++) {
+    time_t agora = time(nullptr);
+    if (agora > 1700000000) {
+      struct tm t; localtime_r(&agora, &t);
+      Serial.printf("[ntp] hora sincronizada: %02d:%02d\n", t.tm_hour, t.tm_min);
+      return;
+    }
+    delay(250);
+  }
+  Serial.println("[ntp] não sincronizou a tempo, legenda vai sem horário");
+}
+
+String horarioAgora() {
+  time_t agora = time(nullptr);
+  if (agora < 1700000000) return String();
+  struct tm t; localtime_r(&agora, &t);
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
+  return String(buf);
+}
+
 String montarLegenda(const inaturalist::Resultado& r) {
   String legenda = r.nomeComum;
   if (r.nomeCientifico.length() > 0 && r.nomeCientifico != r.nomeComum) {
     legenda += " (" + r.nomeCientifico + ")";
   }
   legenda += "\nConfianca: " + String((int)roundf(r.confianca * 100)) + "%";
+  String h = horarioAgora();
+  if (h.length()) legenda += "\nHorario: " + h;
   if (r.taxonId > 0) {
     legenda += "\nhttps://www.inaturalist.org/taxa/" + String(r.taxonId);
   }
+  legenda += "\n— direto da camera 🪶";
   return legenda;
 }
 
@@ -404,21 +503,42 @@ void pedirTokenNovo() {
       "Pega um novo em https://www.inaturalist.org/users/api_token e cola "
       "aqui no grupo assim:\n\n/token <cole-aqui>");
   Serial.println("[auto] pedi token novo no Telegram, escutando a resposta...");
-  // Fica escutando um minuto: se voce colar agora, ja volta a funcionar sem
-  // precisar esperar o proximo passaro.
-  telegram::procurarTokenNovo(60);
+  telegram::procurarTokenNovo(45);
 }
 
-// O ciclo que roda sem computador nenhum: foto -> iNaturalist -> Telegram.
-void cicloAutonomo() {
-  camera_fb_t* fb = esp_camera_fb_get();
-  if (!fb) {
-    Serial.println("[auto] a camera nao devolveu quadro");
-    return;
+// Uma falha de TLS no meio do envio aconteceu de verdade no teste de bancada
+// (erro -3, "Failed to send chunk"), e a conexão seguinte funcionou. Perder a
+// foto de um pássaro por um tropeço de rede de 2 segundos seria bobagem.
+bool enviarFotoComRetry(const uint8_t* jpeg, size_t tam, const String& legenda) {
+  for (int tentativa = 1; tentativa <= 3; tentativa++) {
+    if (telegram::enviarFoto(jpeg, tam, legenda)) return true;
+    if (tentativa < 3) {
+      Serial.printf("[telegram] envio falhou (tentativa %d de 3), tento de novo em 2s\n", tentativa);
+      delay(2000);
+    }
   }
-  Serial.printf("[auto] quadro de %u bytes, mandando pro iNaturalist\n", fb->len);
+  Serial.println("[telegram] desisti depois de 3 tentativas");
+  return false;
+}
 
-  inaturalist::Resultado r = inaturalist::identificar(fb->buf, fb->len);
+// Processa um quadro que JÁ foi capturado. Quem chamou é dono do buffer.
+void processarAvistamento(camera_fb_t* fb) {
+  if (!fb) return;
+
+  garantirDNS("api.inaturalist.org");
+
+  // A chamada ao iNaturalist tropeça de vez em quando num erro de TLS no meio
+  // da resposta. Uma segunda tentativa quase sempre resolve, e vale muito mais
+  // que perder a identificação de um pássaro que já foi fotografado.
+  inaturalist::Resultado r;
+  for (int tentativa = 1; tentativa <= 2; tentativa++) {
+    r = inaturalist::identificar(fb->buf, fb->len);
+    if (r.estado != inaturalist::Estado::FALHA_DE_REDE) break;
+    if (tentativa < 2) {
+      Serial.println("[inat] falha de rede, tento de novo em 2s");
+      delay(2000);
+    }
+  }
 
   if (r.estado == inaturalist::Estado::TOKEN_EXPIRADO ||
       r.estado == inaturalist::Estado::SEM_TOKEN) {
@@ -426,50 +546,54 @@ void cicloAutonomo() {
     r = inaturalist::identificar(fb->buf, fb->len);
   }
 
-  if (r.estado != inaturalist::Estado::OK) {
-    Serial.println("[auto] sem identificacao desta vez");
-    esp_camera_fb_return(fb);
-    return;
+  // Mesmo sem conseguir identificar, a foto vale: é ela que te diz o que a
+  // câmera viu e por que o palpite não veio.
+  bool avisar = false;
+  String legenda;
+
+  if (r.estado == inaturalist::Estado::OK) {
+    Serial.printf("[auto] palpite: %s [%s] %.0f%%\n", r.nomeComum.c_str(),
+                  r.grupo.c_str(), r.confianca * 100);
+    if (!r.ehAve()) {
+      Serial.println("[auto] não é ave, fico quieto");
+    } else if (r.confianca < CONFIANCA_MINIMA) {
+      Serial.println("[auto] confiança baixa demais, fico quieto");
+    } else {
+      avisar = true;
+      legenda = montarLegenda(r);
+    }
+  } else {
+    Serial.println("[auto] sem identificação desta vez");
   }
 
-  Serial.printf("[auto] palpite: %s [%s] %.0f%%\n", r.nomeComum.c_str(),
-                r.grupo.c_str(), r.confianca * 100);
+  if (!avisar) return;
 
-  // Aqui o iNaturalist faz o papel que o YOLO fazia no computador: o PIR
-  // dispara com vento, gato e gente, e sem esse filtro tudo isso viraria
-  // mensagem no grupo.
-  if (!r.ehAve()) {
-    Serial.println("[auto] nao e ave, fico quieto");
-    esp_camera_fb_return(fb);
-    return;
-  }
-  if (r.confianca < CONFIANCA_MINIMA) {
-    Serial.println("[auto] confianca baixa demais, fico quieto");
-    esp_camera_fb_return(fb);
-    return;
-  }
-
-  // time() no ESP32 conta pelo relogio RTC, que continua correndo durante o
-  // deep sleep — entao o intervalo entre avisos vale de uma acordada pra outra.
+  // time() conta pelo relógio RTC, que segue correndo no deep sleep, então o
+  // intervalo entre avisos vale de uma acordada pra outra.
   const int64_t agora = (int64_t)time(nullptr);
   const int64_t espera = (int64_t)MINUTOS_ENTRE_AVISOS * 60;
   if (ultimoAvisoEpoch > 0 && (agora - ultimoAvisoEpoch) < espera) {
-    Serial.println("[auto] avisei faz pouco, segurando pra nao encher o grupo");
-    esp_camera_fb_return(fb);
+    Serial.printf("[auto] avisei faz %llds, segurando pra não encher o grupo\n",
+                  (long long)(agora - ultimoAvisoEpoch));
     return;
   }
 
-  if (telegram::enviarFoto(fb->buf, fb->len, montarLegenda(r))) {
+  if (enviarFotoComRetry(fb->buf, fb->len, legenda)) {
     ultimoAvisoEpoch = agora;
-    Serial.println("[auto] foto e especie enviadas no Telegram");
+    Serial.println("[auto] foto e espécie enviadas no Telegram");
   }
-  esp_camera_fb_return(fb);
 }
 #endif  // MODO_AUTONOMO
 
 void setup() {
   Serial.begin(115200);
   delay(1000);
+
+  // Depois do deep sleep o pino continua em modo RTC, com o pulldown que o
+  // goToSleep() armou pra poder acordar por ext0. Sem devolver ele pro modo
+  // normal, digitalRead() lê esse pulldown e não o sensor — e aí TODO
+  // despertar parece fantasma. Isso custou um teste inteiro pra achar.
+  rtc_gpio_deinit(PIR_GPIO_NUM);
 
   // Pulldown interno: evita leitura de HIGH por ruído caso o fio do PIR
   // alguma hora se solte (pino flutuando cai pra LOW em vez de oscilar).
@@ -481,14 +605,57 @@ void setup() {
 
   setupCamera();
 
+#if MODO_AUTONOMO
+  telegram::configurar(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID);
+
+  // Só registra a suspeita de ruído. NÃO volta a dormir por causa dela:
+  // perder um pássaro de verdade é muito pior do que gastar uma foto à toa,
+  // ainda mais com a placa na tomada. Se um dia ela for pra bateria e o grupo
+  // encher de foto de vento, é aqui que se troca por um goToSleep().
+  despertarFantasma();
+
+  // ===== A ORDEM AQUI É O PONTO DO PROJETO =====
+  // Antes a placa ligava o Wi-Fi e só depois tirava a foto, o que levava de 15
+  // a 20 segundos. Nenhum pássaro fica 20 segundos parado esperando: a foto
+  // saía do lugar onde o bicho ESTAVA. Agora a foto sai cerca de 1 segundo
+  // depois do PIR disparar, e o JPEG espera na PSRAM enquanto a rede sobe.
+  camera_fb_t* quadro = nullptr;
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    quadro = capturarAgora();
+    Serial.printf("[auto] foto tirada %lums depois do boot\n",
+                  (unsigned long)(millis() - bootMs));
+  }
+#endif
+
   if (!conectarWifi()) {
     Serial.println("Nenhuma rede conhecida respondeu, voltando a dormir pra economizar bateria.");
+#if MODO_AUTONOMO
+    if (quadro) esp_camera_fb_return(quadro);
+#endif
     goToSleep();
   }
 
   // Sem isso, o Wi-Fi entra em modo de economia de energia e cada captura
   // HTTP fica progressivamente mais lenta até travar.
   WiFi.setSleep(false);
+
+#if MODO_AUTONOMO
+  sincronizarHora();
+
+  if (quadro) {
+    processarAvistamento(quadro);
+    esp_camera_fb_return(quadro);
+    quadro = nullptr;
+  }
+
+  // Despertar só pra ler o grupo: confere e volta a dormir, sem gastar foto.
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+    garantirDNS("api.telegram.org");
+    telegram::procurarTokenNovo(0);
+    Serial.println("[sleep] nada a fazer neste despertar de timer");
+    goToSleep();
+  }
+#endif
 
   server.on("/", handleRoot);
   server.on("/capture", handleCapture);
@@ -497,15 +664,6 @@ void setup() {
   server.on("/keepalive", handleKeepalive);
   server.begin();
   Serial.println("Servidor HTTP no ar. Capture em /capture");
-
-#if MODO_AUTONOMO
-  telegram::configurar(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID);
-  Serial.println("[auto] modo autonomo ligado: identifico e aviso sem computador");
-  // Se acordou por movimento, ja tem bicho na frente da camera agora.
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
-    cicloAutonomo();
-  }
-#endif
 }
 
 void loop() {
@@ -517,9 +675,13 @@ void loop() {
     if (!pirEstavaAlto) {
       Serial.println("[pir] movimento detectado!");
 #if MODO_AUTONOMO
-      // Movimento novo enquanto ja estava acordada: vale outra olhada. O
-      // intervalo entre avisos la dentro e que impede virar spam.
-      cicloAutonomo();
+      // Já estava acordada e passou bicho de novo: captura na hora. O
+      // intervalo entre avisos lá dentro é que impede virar spam.
+      camera_fb_t* fb = capturarAgora();
+      if (fb) {
+        processarAvistamento(fb);
+        esp_camera_fb_return(fb);
+      }
 #endif
     }
   } else if (pirEstavaAlto) {

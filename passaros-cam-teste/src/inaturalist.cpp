@@ -31,18 +31,59 @@ int lerStatus(WiFiClientSecure& cliente) {
   return linha.substring(primeiroEspaco + 1, primeiroEspaco + 4).toInt();
 }
 
+// Desfaz o "chunked transfer encoding": a resposta vem em pedaços, cada um
+// precedido do seu tamanho em hexadecimal. Sem desfazer, esses números entram
+// no meio do JSON e o parser quebra.
+String desfazerChunked(const String& bruto) {
+  String saida;
+  int i = 0;
+  while (i < (int)bruto.length()) {
+    int fimLinha = bruto.indexOf('\n', i);
+    if (fimLinha < 0) break;
+    String cabeca = bruto.substring(i, fimLinha);
+    cabeca.trim();
+    int ponto = cabeca.indexOf(';');          // extensões de chunk, raras
+    if (ponto >= 0) cabeca = cabeca.substring(0, ponto);
+    long tamanho = strtol(cabeca.c_str(), nullptr, 16);
+    if (tamanho <= 0) break;                  // chunk 0 = fim
+    i = fimLinha + 1;
+    if (i + tamanho > (int)bruto.length()) tamanho = bruto.length() - i;
+    saida += bruto.substring(i, i + tamanho);
+    i += tamanho + 2;                         // pula o CRLF do fim do chunk
+  }
+  return saida.length() ? saida : bruto;
+}
+
 String lerCorpo(WiFiClientSecure& cliente, uint32_t timeoutMs) {
   uint32_t limite = millis() + timeoutMs;
-  while (cliente.connected() && millis() < limite) {
+  bool chunked = false;
+
+  // Cabeçalhos terminam na primeira linha em branco.
+  while (millis() < limite) {
     String linha = cliente.readStringUntil('\n');
-    if (linha == "\r" || linha.isEmpty()) break;
+    String l = linha; l.trim();
+    if (l.length() == 0) break;
+    l.toLowerCase();
+    if (l.startsWith("transfer-encoding:") && l.indexOf("chunked") >= 0) chunked = true;
+    if (!cliente.connected() && !cliente.available()) break;
   }
+
+  // Só para quando a conexão fechou E o buffer esvaziou. A versão anterior
+  // parava assim que connected() virava false, mesmo com bytes ainda no
+  // buffer — era isso que truncava a resposta do iNaturalist e virava
+  // "JSON da resposta veio quebrado: IncompleteInput".
   String corpo;
-  while ((cliente.connected() || cliente.available()) && millis() < limite) {
-    while (cliente.available()) corpo += (char)cliente.read();
-    if (!cliente.available()) delay(10);
-    if (corpo.length() > 0 && !cliente.connected()) break;
+  while (millis() < limite) {
+    bool leuAlgo = false;
+    while (cliente.available()) {
+      corpo += (char)cliente.read();
+      leuAlgo = true;
+    }
+    if (!cliente.connected() && !cliente.available()) break;
+    if (!leuAlgo) delay(5);
   }
+
+  if (chunked) corpo = desfazerChunked(corpo);
   return corpo;
 }
 
