@@ -39,6 +39,11 @@
 // bicho na frente da câmera.
 #define SEGUNDOS_ENTRE_CHECAGENS 60
 
+// Intervalo mínimo entre duas chamadas ao iNaturalist. Protege de PIR nervoso:
+// um sensor que dispara sozinho a cada poucos segundos faria a placa torrar a
+// cota da API (que passa a resetar a conexão) e a bateria junto.
+#define SEGUNDOS_ENTRE_IDENTIFICACOES 25
+
 
 // ===== Mapeamento de pinos - ESP32-CAM AI-Thinker =====
 #define PWDN_GPIO_NUM     32
@@ -405,6 +410,7 @@ bool conectarWifi() {
 // Sobrevive ao deep sleep (não a uma queda de luz — e tudo bem: depois de
 // faltar energia, voltar a avisar é o comportamento certo).
 RTC_DATA_ATTR int64_t ultimoAvisoEpoch = 0;
+RTC_DATA_ATTR int64_t ultimaTentativaEpoch = 0;
 
 // Despertar fantasma: acordou pelo PIR, mas o pino já está baixo. O módulo PIR
 // segura o sinal alto por vários segundos, então se no boot ele já caiu, o que
@@ -525,6 +531,20 @@ bool enviarFotoComRetry(const uint8_t* jpeg, size_t tam, const String& legenda) 
 void processarAvistamento(camera_fb_t* fb) {
   if (!fb) return;
 
+  const int64_t agoraEpoch = (int64_t)time(nullptr);
+
+  // Freio ANTES de gastar a chamada. A versão anterior só segurava o envio, e
+  // quando a identificação falhava nem isso — então um PIR disparando sozinho
+  // a cada 13s virava uma chamada à API a cada 13s, e o iNaturalist começava a
+  // resetar a conexão. Visto ao vivo na bancada.
+  if (ultimaTentativaEpoch > 0 &&
+      (agoraEpoch - ultimaTentativaEpoch) < SEGUNDOS_ENTRE_IDENTIFICACOES) {
+    Serial.printf("[auto] identifiquei faz %llds, pulo esta pra não torrar a cota\n",
+                  (long long)(agoraEpoch - ultimaTentativaEpoch));
+    return;
+  }
+  ultimaTentativaEpoch = agoraEpoch;
+
   garantirDNS("api.inaturalist.org");
 
   // A chamada ao iNaturalist tropeça de vez em quando num erro de TLS no meio
@@ -570,7 +590,7 @@ void processarAvistamento(camera_fb_t* fb) {
 
   // time() conta pelo relógio RTC, que segue correndo no deep sleep, então o
   // intervalo entre avisos vale de uma acordada pra outra.
-  const int64_t agora = (int64_t)time(nullptr);
+  const int64_t agora = agoraEpoch;
   const int64_t espera = (int64_t)MINUTOS_ENTRE_AVISOS * 60;
   if (ultimoAvisoEpoch > 0 && (agora - ultimoAvisoEpoch) < espera) {
     Serial.printf("[auto] avisei faz %llds, segurando pra não encher o grupo\n",
