@@ -22,6 +22,17 @@ bool enviarFoto(const uint8_t* jpeg, size_t tamanho, const String& legenda);
 // Procura no grupo uma mensagem "/token <valor>" mais nova que a última já
 // vista e, se achar, salva via token_store. Devolve true se salvou um token.
 // Espera até esperaSegundos pela resposta (long polling do Telegram).
+// O que o grupo pediu desde a última olhada.
+struct Comandos {
+  bool tokenNovo = false;   // chegou "/token <valor>"
+  bool pediuFoto = false;   // chegou "/foto"
+};
+
+// Lê o grupo e devolve o que foi pedido. Só obedece mensagens vindas do
+// TELEGRAM_CHAT_ID configurado: qualquer um pode achar o bot e mandar comando.
+Comandos procurarComandos(uint16_t esperaSegundos);
+
+// Atalho pra quem só quer saber do token.
 bool procurarTokenNovo(uint16_t esperaSegundos);
 
 }  // namespace telegram

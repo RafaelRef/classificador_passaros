@@ -10,6 +10,7 @@
 #include <time.h>
 #include <lwip/dns.h>
 #include "recorte.h"
+#include "servidor.h"
 // ===== Compatibilidade com credenciais antigas =====
 // Quem ainda tiver um wifi_credentials.h de uma rede só continua compilando.
 #if !defined(WIFI_SSID_1) && defined(WIFI_SSID)
@@ -43,12 +44,27 @@
 // Intervalo mínimo entre duas chamadas ao iNaturalist. Protege de PIR nervoso:
 // um sensor que dispara sozinho a cada poucos segundos faria a placa torrar a
 // cota da API (que passa a resetar a conexão) e a bateria junto.
-#define SEGUNDOS_ENTRE_IDENTIFICACOES 25
+#define SEGUNDOS_ENTRE_IDENTIFICACOES 12
 
 // Intervalo entre o quadro de referência e o que vale. Pássaro quase nunca
 // fica parado — pula, vira a cabeça, abre a asa — e é esse movimento que
 // revela onde ele está no quadro.
 #define MS_ENTRE_QUADROS 250
+
+// Piso entre dois avisos quaisquer. Existe só pra não disparar rajada; a
+// contenção de verdade é por espécie, logo abaixo.
+#define SEGUNDOS_ENTRE_AVISOS 30
+
+// Quanto tempo segurar um aviso da MESMA espécie. Serve pro caso do bicho que
+// pousou e ficou: ninguém quer 40 fotos do mesmo sabiá parado. Espécie
+// diferente passa na hora, porque aí é notícia.
+#define MINUTOS_ENTRE_AVISOS_MESMA_ESPECIE 10
+
+// Depois de um pássaro confirmado, fica acordada com o Wi-Fi no ar por este
+// tempo em vez de dormir. Se veio um, é provável que venha outro, e assim o
+// próximo não paga de novo os ~15s de acordar e conectar. Só vale com a placa
+// na tomada; na bateria, baixar isto é o primeiro lugar pra mexer.
+#define SEGUNDOS_DE_VIGILIA_APOS_AVE 180
 
 // Mandar a foto mesmo quando não conseguiu identificar. Ligado de propósito:
 // sem isso não dá pra distinguir "não passou bicho" de "a placa morreu", e foi
@@ -367,6 +383,45 @@ static const RedeWifi REDES[] = {
 };
 static const int QUANTAS_REDES = sizeof(REDES) / sizeof(REDES[0]);
 
+// O que funcionou da última vez, guardado na memória que sobrevive ao deep
+// sleep. Ligar direto no mesmo ponto de acesso e canal pula a varredura do ar,
+// que custa ~2s de CADA acordada. E a varredura só é mesmo necessária quando a
+// placa muda de lugar — o que acontece uma vez por viagem, não a cada pássaro.
+RTC_DATA_ATTR uint8_t bssidSalvo[6] = {0};
+RTC_DATA_ATTR int32_t canalSalvo = 0;
+RTC_DATA_ATTR int redeSalva = -1;
+
+// Prazo curto no atalho: se o ponto de acesso não está mais ali, é melhor
+// descobrir em 4s e partir pra varredura do que insistir o timeout inteiro.
+#define WIFI_TIMEOUT_ATALHO_MS 4000
+
+void guardarComoFuncionou(int indice) {
+  const uint8_t* b = WiFi.BSSID();
+  if (!b) return;
+  memcpy((void*)bssidSalvo, b, 6);
+  canalSalvo = WiFi.channel();
+  redeSalva = indice;
+}
+
+bool tentarAtalho() {
+  if (canalSalvo <= 0 || redeSalva < 0 || redeSalva >= QUANTAS_REDES) return false;
+  Serial.printf("[wifi] atalho: \"%s\" no canal %d", REDES[redeSalva].ssid,
+                (int)canalSalvo);
+  WiFi.begin(REDES[redeSalva].ssid, REDES[redeSalva].senha, canalSalvo, bssidSalvo);
+  const unsigned long inicio = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - inicio > WIFI_TIMEOUT_ATALHO_MS) {
+      Serial.println(" nao foi, vou varrer o ar");
+      WiFi.disconnect();
+      canalSalvo = 0;   // não insiste num atalho que já falhou
+      return false;
+    }
+    delay(100);
+  }
+  Serial.printf(" conectou! IP: %s\n", WiFi.localIP().toString().c_str());
+  return true;
+}
+
 bool tentarRede(const RedeWifi& rede) {
   Serial.printf("[wifi] tentando \"%s\"", rede.ssid);
   WiFi.begin(rede.ssid, rede.senha);
@@ -390,6 +445,9 @@ bool tentarRede(const RedeWifi& rede) {
 // de rádio ligado por acordada.
 bool conectarWifi() {
   WiFi.mode(WIFI_STA);
+
+  if (tentarAtalho()) return true;
+
   int vistas = WiFi.scanNetworks(/*async=*/false, /*mostrar_ocultas=*/true);
 
   // 1a passada: só as redes que a varredura enxergou, na ordem do arquivo.
@@ -399,6 +457,7 @@ bool conectarWifi() {
       if (WiFi.SSID(j) == REDES[i].ssid) porPerto = true;
     }
     if (porPerto && tentarRede(REDES[i])) {
+      guardarComoFuncionou(i);
       WiFi.scanDelete();
       return true;
     }
@@ -413,6 +472,7 @@ bool conectarWifi() {
         if (WiFi.SSID(j) == REDES[i].ssid) porPerto = true;
       }
       if (!porPerto && tentarRede(REDES[i])) {
+        guardarComoFuncionou(i);
         WiFi.scanDelete();
         return true;
       }
@@ -427,6 +487,10 @@ bool conectarWifi() {
 // faltar energia, voltar a avisar é o comportamento certo).
 RTC_DATA_ATTR int64_t ultimoAvisoEpoch = 0;
 RTC_DATA_ATTR int64_t ultimaTentativaEpoch = 0;
+RTC_DATA_ATTR int ultimaEspecieId = 0;
+
+// Até quando ficar acordada depois de ver um pássaro (0 = sem vigília).
+unsigned long vigiliaAteMs = 0;
 
 // Despertar fantasma: acordou pelo PIR, mas o pino já está baixo. O módulo PIR
 // segura o sinal alto por vários segundos, então se no boot ele já caiu, o que
@@ -511,14 +575,25 @@ void garantirDNS(const char* host) {
 }
 
 // Sem isto o ESP32 acha que é 1970 e a legenda sai com horário errado.
+RTC_DATA_ATTR int64_t ultimoNtpEpoch = 0;
+
 void sincronizarHora() {
+  // O relógio do ESP32 segue correndo durante o deep sleep, então uma
+  // sincronização vale por horas. Repetir a cada acordada era meio segundo
+  // jogado fora em todo pássaro.
+  const int64_t agora = (int64_t)time(nullptr);
+  if (agora > 1700000000 && (agora - ultimoNtpEpoch) < 6 * 3600) {
+    return;
+  }
+
   configTime(0, 0, "a.st1.ntp.br", "pool.ntp.org");
   setenv("TZ", "<-03>3", 1);   // Brasília, sem horário de verão
   tzset();
   for (int i = 0; i < 24; i++) {
-    time_t agora = time(nullptr);
-    if (agora > 1700000000) {
-      struct tm t; localtime_r(&agora, &t);
+    time_t agora2 = time(nullptr);
+    if (agora2 > 1700000000) {
+      struct tm t; localtime_r(&agora2, &t);
+      ultimoNtpEpoch = (int64_t)agora2;
       Serial.printf("[ntp] hora sincronizada: %02d:%02d\n", t.tm_hour, t.tm_min);
       return;
     }
@@ -576,7 +651,13 @@ bool enviarFotoComRetry(const uint8_t* jpeg, size_t tam, const String& legenda) 
 }
 
 // Processa um quadro que JÁ foi capturado. Quem chamou é dono do buffer.
-void processarAvistamento(camera_fb_t* fb) {
+//
+// `forcado` vem de um "/foto" pedido no grupo. Nesse caso todos os freios são
+// furados: eles existem pra conter avistamento automático repetido, não pra
+// ignorar uma pessoa pedindo.
+void processarAvistamento(camera_fb_t* fb, bool forcado = false);
+
+void processarAvistamento(camera_fb_t* fb, bool forcado) {
   if (!fb) return;
 
   const int64_t agoraEpoch = (int64_t)time(nullptr);
@@ -585,7 +666,7 @@ void processarAvistamento(camera_fb_t* fb) {
   // quando a identificação falhava nem isso — então um PIR disparando sozinho
   // a cada 13s virava uma chamada à API a cada 13s, e o iNaturalist começava a
   // resetar a conexão. Visto ao vivo na bancada.
-  if (ultimaTentativaEpoch > 0 &&
+  if (!forcado && ultimaTentativaEpoch > 0 &&
       (agoraEpoch - ultimaTentativaEpoch) < SEGUNDOS_ENTRE_IDENTIFICACOES) {
     Serial.printf("[auto] identifiquei faz %llds, pulo esta pra não torrar a cota\n",
                   (long long)(agoraEpoch - ultimaTentativaEpoch));
@@ -671,7 +752,22 @@ void processarAvistamento(camera_fb_t* fb) {
                   r.grupo.c_str(), r.confianca * 100);
   }
 
-  if (confiavel && r.ehAve()) {
+  if (forcado) {
+    // Pediram a foto: ela vai, seja lá o que a câmera tenha visto.
+    avisar = true;
+    legenda = "📸 Foto pedida no grupo";
+    if (confiavel) {
+      legenda += "\n" + r.nomeComum + " (" +
+                 String((int)roundf(r.confianca * 100)) + "%)";
+    } else if (r.estado == inaturalist::Estado::OK) {
+      legenda += "\nPalpite fraco: " + r.nomeComum + " (" +
+                 String((int)roundf(r.confianca * 100)) + "%)";
+    } else {
+      legenda += "\nNada identificável no quadro";
+    }
+    String h = horarioAgora();
+    if (h.length()) legenda += "\nHorario: " + h;
+  } else if (confiavel && r.ehAve()) {
     avisar = true;
     legenda = montarLegenda(r);
   } else if (confiavel) {
@@ -694,19 +790,45 @@ void processarAvistamento(camera_fb_t* fb) {
 
   if (!avisar) return;
 
-  // time() conta pelo relógio RTC, que segue correndo no deep sleep, então o
-  // intervalo entre avisos vale de uma acordada pra outra.
+  // time() conta pelo relógio RTC, que segue correndo no deep sleep, então os
+  // intervalos valem de uma acordada pra outra.
+  //
+  // A regra aqui já foi "10 minutos de silêncio depois de qualquer aviso", e
+  // isso estava errado pro uso real: o Rafael mostrou um segundo pássaro
+  // minutos depois do primeiro e não recebeu nada. Num comedouro cada visita
+  // interessa. O que incomoda é o mesmo bicho pousado rendendo 40 fotos — e
+  // isso é contenção POR ESPÉCIE, não por tempo.
   const int64_t agora = agoraEpoch;
-  const int64_t espera = (int64_t)MINUTOS_ENTRE_AVISOS * 60;
-  if (ultimoAvisoEpoch > 0 && (agora - ultimoAvisoEpoch) < espera) {
-    Serial.printf("[auto] avisei faz %llds, segurando pra não encher o grupo\n",
-                  (long long)(agora - ultimoAvisoEpoch));
+  const int64_t desdeUltimo = ultimoAvisoEpoch > 0 ? agora - ultimoAvisoEpoch : 999999;
+  const bool mesmaEspecie = (r.taxonId > 0 && r.taxonId == ultimaEspecieId);
+
+  if (!forcado && desdeUltimo < SEGUNDOS_ENTRE_AVISOS) {
+    Serial.printf("[auto] avisei faz %llds, piso de %ds entre avisos\n",
+                  (long long)desdeUltimo, SEGUNDOS_ENTRE_AVISOS);
+    return;
+  }
+  if (!forcado && mesmaEspecie &&
+      desdeUltimo < (int64_t)MINUTOS_ENTRE_AVISOS_MESMA_ESPECIE * 60) {
+    Serial.printf("[auto] já avisei %s faz %llds, segurando (espécie diferente passaria)\n",
+                  r.nomeComum.c_str(), (long long)desdeUltimo);
     return;
   }
 
   if (enviarFotoComRetry(fb->buf, fb->len, legenda)) {
     ultimoAvisoEpoch = agora;
-    Serial.println("[auto] foto e espécie enviadas no Telegram");
+    if (confiavel && r.ehAve()) {
+      ultimaEspecieId = r.taxonId;
+      // Arquiva no site DEPOIS do Telegram: o aviso no celular não espera o
+      // histórico. Se falhar, perdeu-se um registro, não o aviso.
+      servidor::enviar(fb->buf, fb->len, r.nomeComum, r.nomeCientifico, r.confianca);
+      // Veio um pássaro: fica de vigília em vez de dormir, pro próximo não
+      // pagar de novo o preço de acordar e conectar.
+      vigiliaAteMs = millis() + (unsigned long)SEGUNDOS_DE_VIGILIA_APOS_AVE * 1000UL;
+      Serial.printf("[auto] foto e espécie enviadas; fico de vigília %ds\n",
+                    SEGUNDOS_DE_VIGILIA_APOS_AVE);
+    } else {
+      Serial.println("[auto] foto enviada (sem espécie)");
+    }
   }
 }
 
@@ -796,8 +918,19 @@ void setup() {
   // Despertar só pra ler o grupo: confere e volta a dormir, sem gastar foto.
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
     garantirDNS("api.telegram.org");
-    telegram::procurarTokenNovo(0);
-    Serial.println("[sleep] nada a fazer neste despertar de timer");
+    const telegram::Comandos pedidos = telegram::procurarComandos(0);
+    if (pedidos.pediuFoto) {
+      Serial.println("[telegram] pediram /foto no grupo");
+      camera_fb_t* sobDemanda = capturarAgora();
+      if (sobDemanda) {
+        processarAvistamento(sobDemanda, /*forcado=*/true);
+        esp_camera_fb_return(sobDemanda);
+      } else {
+        telegram::enviarMensagem("Pediram foto, mas a câmera não respondeu.");
+      }
+    } else {
+      Serial.println("[sleep] nada a fazer neste despertar de timer");
+    }
     goToSleep();
   }
 #endif
@@ -859,6 +992,32 @@ void loop() {
   if (sessaoAoVivoAtiva()) {
     return;
   }
+
+#if MODO_AUTONOMO
+  // Enquanto está acordada (vigília depois de um pássaro, ou os segundos antes
+  // de dormir), vale olhar o grupo de vez em quando: o Wi-Fi já está no ar, e
+  // sem isto um "/foto" mandado durante a vigília só seria visto minutos
+  // depois, quando ela finalmente dormisse e acordasse pelo timer.
+  static unsigned long ultimaOlhadaMs = 0;
+  if (millis() - ultimaOlhadaMs > 15000UL) {
+    ultimaOlhadaMs = millis();
+    if (telegram::procurarComandos(0).pediuFoto) {
+      Serial.println("[telegram] pediram /foto (estava acordada)");
+      camera_fb_t* sobDemanda = capturarAgora();
+      if (sobDemanda) {
+        processarAvistamento(sobDemanda, /*forcado=*/true);
+        esp_camera_fb_return(sobDemanda);
+      }
+    }
+  }
+#endif
+
+  // Vigília depois de um pássaro: segura o sono pra que o próximo seja
+  // fotografado e enviado em segundos, e não nos ~15s de acordar e conectar.
+  if (vigiliaAteMs && (long)(millis() - vigiliaAteMs) < 0) {
+    return;
+  }
+  vigiliaAteMs = 0;
 
   if (semMovimentoHaTempoDemais || acordadoHaTempoDemais) {
     goToSleep();

@@ -207,11 +207,12 @@ bool enviarFoto(const uint8_t* jpeg, size_t tamanho, const String& legenda) {
   return ok;
 }
 
-bool procurarTokenNovo(uint16_t esperaSegundos) {
-  if (!configurado()) return false;
+Comandos procurarComandos(uint16_t esperaSegundos) {
+  Comandos achados;
+  if (!configurado()) return achados;
 
   WiFiClientSecure cliente;
-  if (!conectar(cliente)) return false;
+  if (!conectar(cliente)) return achados;
 
   const int32_t offset = lerOffset();
   cliente.printf("GET /bot%s/getUpdates?offset=%d&timeout=%u&allowed_updates=[\"message\"] HTTP/1.1\r\n",
@@ -223,7 +224,7 @@ bool procurarTokenNovo(uint16_t esperaSegundos) {
   // timeout da leitura precisa ser maior que isso.
   String corpo = lerCorpo(cliente, (uint32_t)esperaSegundos * 1000UL + 15000UL);
   cliente.stop();
-  if (corpo.isEmpty()) return false;
+  if (corpo.isEmpty()) return achados;
 
   // Filtro: sem isso o JSON inteiro do Telegram não cabe confortavelmente.
   JsonDocument filtro;
@@ -235,10 +236,9 @@ bool procurarTokenNovo(uint16_t esperaSegundos) {
   DeserializationError erro = deserializeJson(doc, corpo, DeserializationOption::Filter(filtro));
   if (erro) {
     Serial.printf("[telegram] JSON do getUpdates veio quebrado: %s\n", erro.c_str());
-    return false;
+    return achados;
   }
 
-  bool salvou = false;
   int32_t maiorUpdate = offset - 1;
   for (JsonObject update : doc["result"].as<JsonArray>()) {
     int32_t updateId = update["update_id"] | 0;
@@ -254,18 +254,33 @@ bool procurarTokenNovo(uint16_t esperaSegundos) {
 
     String t = String(texto);
     t.trim();
+
+    // "/foto" pede uma foto da varanda agora, sem esperar passar bicho. Nasceu
+    // de um pedido direto: com o site ainda não publicado, o Telegram é a
+    // única janela pra ver o que está acontecendo lá fora.
+    if (t == "/foto" || t.startsWith("/foto@")) {
+      achados.pediuFoto = true;
+      continue;
+    }
+
     if (!t.startsWith(PREFIXO_COMANDO)) continue;
 
     String novo = t.substring(strlen(PREFIXO_COMANDO));
     novo.trim();
     if (novo.isEmpty()) continue;
 
-    if (token_store::salvar(novo)) salvou = true;
+    if (token_store::salvar(novo)) achados.tokenNovo = true;
   }
 
-  // Confirma os updates lidos pra não receber de novo no próximo boot.
+  // Confirma os updates lidos pra não receber o mesmo comando de novo no
+  // próximo boot — senão um "/foto" viraria uma foto a cada acordada, pra
+  // sempre.
   if (maiorUpdate >= offset) salvarOffset(maiorUpdate + 1);
-  return salvou;
+  return achados;
+}
+
+bool procurarTokenNovo(uint16_t esperaSegundos) {
+  return procurarComandos(esperaSegundos).tokenNovo;
 }
 
 }  // namespace telegram

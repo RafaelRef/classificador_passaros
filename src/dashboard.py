@@ -17,6 +17,7 @@ import functools
 import io
 import os
 import pathlib
+import secrets
 import threading
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -28,6 +29,7 @@ from flask import Flask, abort, jsonify, render_template, request, send_file
 
 from .detector import AnimalDetector
 from .esp32cam import ESP32Cam
+from .identify import Identification
 from .storage import SightingsStore
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -665,6 +667,85 @@ def thumb(filename: str):
 # Três rotas finas em cima do ESP32Cam. Elas existem pro navegador nunca falar
 # direto com o ESP: ele aguenta uma conexão por vez, e o celular de cada pessoa
 # da casa com o dashboard aberto seria uma conexão a mais.
+
+
+# ===== Recebimento dos avistamentos que a placa identificou sozinha =====
+#
+# É aqui que os dois mundos do projeto se encontram. A placa roda sem
+# computador nenhum e avisa pelo Telegram; o dashboard guarda o histórico. Até
+# esta rota existir, eram mundos separados: os pássaros que a placa reconhecia
+# nunca entravam no banco, e sumiam na rolagem do grupo. Quem quisesse ver "o
+# que já passou aqui" não tinha onde olhar.
+#
+# Mandando pra cá, a galeria, os gráficos e a contagem por espécie que já
+# existem passam a incluir o que veio da varanda, sem nenhuma tela nova.
+
+# Foto em SVGA sai com 20-35 KB. 2 MB dá folga enorme e evita que um pedido
+# malformado (ou mal-intencionado) encha o disco.
+TAMANHO_MAXIMO_FOTO = 2 * 1024 * 1024
+
+
+@app.route("/api/avistamento", methods=["POST"])
+def receber_avistamento():
+    esperado = (os.getenv("PASSAROS_INGEST_TOKEN") or "").strip()
+    if not esperado:
+        # Falha FECHADA de propósito. Quando este site estiver publicado, sem
+        # token qualquer um na internet poderia inventar avistamentos no seu
+        # histórico. Recusar é melhor do que aceitar de todo mundo.
+        app.logger.warning("recusei um avistamento: falta configurar PASSAROS_INGEST_TOKEN")
+        abort(503, "recebimento desligado: configure PASSAROS_INGEST_TOKEN no .env")
+
+    # compare_digest em vez de == pra não vazar o token pelo tempo de resposta.
+    if not secrets.compare_digest(request.headers.get("X-Token", ""), esperado):
+        abort(401, "token invalido")
+
+    foto = request.files.get("foto")
+    if foto is None:
+        abort(400, "faltou a foto")
+    dados = foto.read(TAMANHO_MAXIMO_FOTO + 1)
+    if len(dados) > TAMANHO_MAXIMO_FOTO:
+        abort(413, "foto grande demais")
+    # Confere o conteúdo em vez de confiar no nome do arquivo.
+    if not dados.startswith(b"\xff\xd8\xff"):
+        abort(400, "isso nao e um JPEG")
+
+    especie = (request.form.get("especie") or "").strip()[:120]
+    if not especie:
+        abort(400, "faltou a especie")
+    cientifico = (request.form.get("nome_cientifico") or "").strip()[:120] or None
+
+    try:
+        confianca = float(request.form.get("confianca", "0"))
+    except ValueError:
+        confianca = 0.0
+    confianca = min(max(confianca, 0.0), 1.0)
+
+    agora = datetime.now(timezone.utc)
+    # O sufixo aleatório evita que duas fotos do mesmo segundo se sobrescrevam.
+    nome = f"placa-{agora.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.jpg"
+    caminho = CAPTURES_DIR / nome
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    # Grava os bytes como vieram: a placa já mandou JPEG, e recodificar só
+    # perderia qualidade. write_bytes também não sofre do problema que o
+    # cv2.imwrite tem com caminho acentuado (veja src/imageio.py).
+    caminho.write_bytes(dados)
+
+    store = SightingsStore(DB_PATH)
+    try:
+        novo_id = store.add(
+            Identification(
+                species_common_name=especie,
+                species_scientific_name=cientifico,
+                confidence=confianca,
+                source="placa",
+            ),
+            caminho,
+        )
+    finally:
+        store.close()
+
+    app.logger.info("avistamento da placa: %s (%.0f%%) -> %s", especie, confianca * 100, nome)
+    return jsonify({"ok": True, "id": novo_id, "foto": nome}), 201
 
 
 @app.route("/camera/estado")

@@ -159,6 +159,26 @@ Resultado identificar(const uint8_t* jpeg, size_t tamanho) {
   cabeca += "--" + limite + "\r\n";
   cabeca += "Content-Disposition: form-data; name=\"locale\"\r\n\r\n";
   cabeca += "pt-BR\r\n";
+
+#if defined(LATITUDE) && defined(LONGITUDE)
+  // Dizer ONDE a foto foi tirada muda duas coisas de uma vez.
+  //
+  // Sem isto, o serviço compara a foto contra o mundo inteiro — e no primeiro
+  // acerto do projeto ele respondeu "Azulão-oriental", um pássaro
+  // norte-americano que não ocorre no litoral de São Paulo. Com as
+  // coordenadas, espécies que de fato vivem aqui passam na frente.
+  //
+  // E a lista de candidatos encolhe, o que importa porque aquela resposta
+  // tinha 141 KB e levou 8,6 dos ~18 segundos do ciclo inteiro: metade do
+  // tempo era download de palpites de outros continentes.
+  cabeca += "--" + limite + "\r\n";
+  cabeca += "Content-Disposition: form-data; name=\"lat\"\r\n\r\n";
+  cabeca += String(LATITUDE, 5) + "\r\n";
+  cabeca += "--" + limite + "\r\n";
+  cabeca += "Content-Disposition: form-data; name=\"lng\"\r\n\r\n";
+  cabeca += String(LONGITUDE, 5) + "\r\n";
+#endif
+
   cabeca += "--" + limite + "\r\n";
   cabeca += "Content-Disposition: form-data; name=\"image\"; filename=\"frame.jpg\"\r\n";
   cabeca += "Content-Type: image/jpeg\r\n\r\n";
