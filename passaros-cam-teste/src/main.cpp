@@ -651,6 +651,26 @@ bool enviarFotoComRetry(const uint8_t* jpeg, size_t tam, const String& legenda) 
   return false;
 }
 
+// Mesma teimosia do envio de foto, agora pra texto.
+//
+// Sem isto, um único "connection reset by peer" engolia a resposta do /resumo
+// em silêncio: a serial registrava que o comando foi lido, e quem pediu no
+// grupo não recebia nada. Visto acontecendo com a janela ao vivo aberta —
+// servir /capture e abrir TLS pro Telegram ao mesmo tempo aperta a memória,
+// porque cada conexão segura custa dezenas de KB.
+bool enviarMensagemComRetry(const String& texto) {
+  for (int tentativa = 1; tentativa <= 3; tentativa++) {
+    if (telegram::enviarMensagem(texto)) return true;
+    if (tentativa < 3) {
+      Serial.printf("[telegram] mensagem falhou (tentativa %d de 3), tento de novo em 2s\n",
+                    tentativa);
+      delay(2000);
+    }
+  }
+  Serial.println("[telegram] desisti de mandar a mensagem depois de 3 tentativas");
+  return false;
+}
+
 // Processa um quadro que JÁ foi capturado. Quem chamou é dono do buffer.
 //
 // `forcado` vem de um "/foto" pedido no grupo. Nesse caso todos os freios são
@@ -923,7 +943,7 @@ void setup() {
     const telegram::Comandos pedidos = telegram::procurarComandos(0);
     if (pedidos.pediuResumo) {
       Serial.println("[telegram] pediram /resumo no grupo");
-      telegram::enviarMensagem(resumo::montar());
+      enviarMensagemComRetry(resumo::montar());
     }
     if (pedidos.pediuFoto) {
       Serial.println("[telegram] pediram /foto no grupo");
@@ -932,7 +952,7 @@ void setup() {
         processarAvistamento(sobDemanda, /*forcado=*/true);
         esp_camera_fb_return(sobDemanda);
       } else {
-        telegram::enviarMensagem("Pediram foto, mas a câmera não respondeu.");
+        enviarMensagemComRetry("Pediram foto, mas a câmera não respondeu.");
       }
     } else {
       Serial.println("[sleep] nada a fazer neste despertar de timer");
@@ -990,27 +1010,23 @@ void loop() {
   bool semMovimentoHaTempoDemais = (now - lastMotionMs) > HANGOVER_MS;
   bool acordadoHaTempoDemais = (now - bootMs) > MAX_AWAKE_MS;
 
-  // Enquanto alguém estiver assistindo pelo dashboard, as duas condições acima
-  // ficam suspensas — senão a janela ao vivo morreria 10s depois do bicho sair
-  // do quadro, que é justamente quando a pessoa ainda está olhando. O que
-  // limita a sessão são o vencimento do keepalive e o MAX_LIVE_MS, os dois
-  // dentro de sessaoAoVivoAtiva().
-  if (sessaoAoVivoAtiva()) {
-    return;
-  }
-
 #if MODO_AUTONOMO
-  // Enquanto está acordada (vigília depois de um pássaro, ou os segundos antes
-  // de dormir), vale olhar o grupo de vez em quando: o Wi-Fi já está no ar, e
-  // sem isto um "/foto" mandado durante a vigília só seria visto minutos
+  // Olhar o grupo de vez em quando enquanto está acordada: o Wi-Fi já está no
+  // ar, e sem isto um "/foto" mandado durante a vigília só seria visto minutos
   // depois, quando ela finalmente dormisse e acordasse pelo timer.
+  //
+  // ISTO PRECISA VIR ANTES do desvio da sessão ao vivo logo abaixo. Estava
+  // depois, e o efeito era perverso: com a janela ao vivo aberta — exatamente
+  // quando a pessoa está de olho e mais propensa a mandar um comando — a placa
+  // saía do loop antes de chegar aqui e ignorava o grupo por completo. Quem
+  // pedia /resumo não recebia nada e concluía que a placa estava lenta.
   static unsigned long ultimaOlhadaMs = 0;
   if (millis() - ultimaOlhadaMs > 15000UL) {
     ultimaOlhadaMs = millis();
     const telegram::Comandos pedidosAcordada = telegram::procurarComandos(0);
     if (pedidosAcordada.pediuResumo) {
       Serial.println("[telegram] pediram /resumo (estava acordada)");
-      telegram::enviarMensagem(resumo::montar());
+      enviarMensagemComRetry(resumo::montar());
     }
     if (pedidosAcordada.pediuFoto) {
       Serial.println("[telegram] pediram /foto (estava acordada)");
@@ -1022,6 +1038,15 @@ void loop() {
     }
   }
 #endif
+
+  // Enquanto alguém estiver assistindo pelo dashboard, as duas condições acima
+  // ficam suspensas — senão a janela ao vivo morreria 10s depois do bicho sair
+  // do quadro, que é justamente quando a pessoa ainda está olhando. O que
+  // limita a sessão são o vencimento do keepalive e o MAX_LIVE_MS, os dois
+  // dentro de sessaoAoVivoAtiva().
+  if (sessaoAoVivoAtiva()) {
+    return;
+  }
 
   // Vigília depois de um pássaro: segura o sono pra que o próximo seja
   // fotografado e enviado em segundos, e não nos ~15s de acordar e conectar.
