@@ -52,9 +52,39 @@ import sys
 import threading
 import time
 
-# A sessão às vezes abre numa pasta diferente desta, e aí "from src import ..."
-# acharia o projeto errado. Fixar a pasta deste arquivo resolve.
-RAIZ = pathlib.Path(__file__).resolve().parent
+def achar_projeto() -> pathlib.Path:
+    """Descobre onde estÃ¡ o projeto, mesmo com este arquivo copiado pra longe.
+
+    Normalmente Ã© a pasta deste arquivo. Mas uma cÃ³pia solta â na pasta de
+    downloads, por exemplo â nÃ£o tem o src/ do lado, e sem isto o programa
+    morreria num ImportError que nÃ£o explica nada. EntÃ£o ele procura o projeto
+    nos lugares onde ele costuma estar antes de desistir.
+    """
+    aqui = pathlib.Path(__file__).resolve().parent
+    if (aqui / "src" / "detector.py").exists():
+        return aqui
+
+    candidatos = []
+    forcado = os.getenv("PASSAROS_RAIZ")
+    if forcado:
+        candidatos.append(pathlib.Path(forcado))
+    casa = pathlib.Path.home()
+    for meio in ("OneDrive/Área de Trabalho", "Área de Trabalho", "Desktop", "."):
+        for nome in ("classificador de passaros V2", "classificador_passaros"):
+            candidatos.append(casa / meio / nome)
+
+    for c in candidatos:
+        if (c / "src" / "detector.py").exists():
+            print(f"(rodando de fora do projeto; usando {c})")
+            return c
+
+    print("Não achei a pasta do projeto a partir deste arquivo.")
+    print("Roda a cópia que está dentro do projeto, ou aponta o caminho:")
+    print(r"  set PASSAROS_RAIZ=C:\caminho\do\projeto")
+    raise SystemExit(1)
+
+
+RAIZ = achar_projeto()
 sys.path.insert(0, str(RAIZ))
 
 import cv2  # noqa: E402
@@ -110,6 +140,17 @@ class Especiador:
 
         caminho = os.getenv("INATURALIST_TOKEN_PATH", "data/inaturalist_token.txt")
         loja = TokenStore(RAIZ / caminho, initial_token=os.getenv("INATURALIST_TOKEN", ""))
+
+        # Sem token, toda consulta voltaria 401 e a janela ficaria piscando erro
+        # a cada 15 segundos sem dizer o motivo. O token do iNaturalist vence em
+        # ~24h, e quem costuma recebê-lo é a placa (pelo /token no grupo do
+        # Telegram) — o computador pode muito bem nunca ter visto um.
+        if not (loja.get() or "").strip():
+            raise RuntimeError(
+                "sem token do iNaturalist. Pega um em "
+                "https://www.inaturalist.org/users/api_token e poe no .env "
+                "como INATURALIST_TOKEN=... (vence em ~24h)"
+            )
         self._identificador = build_identifier(
             os.getenv("IDENTIFY_BACKEND", "inaturalist"),
             inaturalist_token_provider=loja.get,
@@ -197,7 +238,9 @@ def main() -> int:
             especiador = Especiador()
             print("identificação de espécie ligada")
         except Exception as e:
-            print(f"sem identificação de espécie ({type(e).__name__}: {e})")
+            print(f"AVISO: {e}")
+            print("       seguindo só com as caixas do YOLO.")
+            especiador = None
 
     guardiao = Guardiao(cam)
     cv2.namedWindow(JANELA, cv2.WINDOW_NORMAL)
