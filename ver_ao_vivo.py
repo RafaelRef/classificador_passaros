@@ -123,6 +123,30 @@ BRANCO = (240, 240, 240)
 PRETO = (20, 20, 20)
 
 
+def limpar_token(bruto: str) -> str:
+    """Aceita o token colado de qualquer jeito plausível.
+
+    A página do iNaturalist devolve um JSON — {"api_token":"eyJ..."} — e é
+    natural copiar o bloco inteiro em vez de só o miolo. Também é fácil sobrar
+    aspas ou um "Bearer" na frente. Nada disso é erro de quem colou, então o
+    programa desembrulha em vez de dar 401 e culpar o token.
+    """
+    t = (bruto or "").strip()
+    if not t:
+        return ""
+    if t.startswith("{"):
+        try:
+            import json
+
+            t = str(json.loads(t).get("api_token", "")).strip()
+        except (ValueError, AttributeError):
+            pass
+    t = t.strip().strip('"').strip("'").strip()
+    if t.lower().startswith("bearer "):
+        t = t[7:].strip()
+    return t
+
+
 def texto(img, s, xy, cor=BRANCO, escala=0.5, grossura=1):
     """Escreve com um contorno escuro atrás, pra ler em cima de qualquer fundo."""
     cv2.putText(img, s, xy, cv2.FONT_HERSHEY_SIMPLEX, escala, PRETO, grossura + 2,
@@ -139,7 +163,8 @@ class Especiador:
         from src.token_store import TokenStore
 
         caminho = os.getenv("INATURALIST_TOKEN_PATH", "data/inaturalist_token.txt")
-        loja = TokenStore(RAIZ / caminho, initial_token=os.getenv("INATURALIST_TOKEN", ""))
+        loja = TokenStore(RAIZ / caminho,
+                          initial_token=limpar_token(os.getenv("INATURALIST_TOKEN", "")))
 
         # Sem token, toda consulta voltaria 401 e a janela ficaria piscando erro
         # a cada 15 segundos sem dizer o motivo. O token do iNaturalist vence em
