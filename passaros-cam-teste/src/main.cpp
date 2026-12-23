@@ -578,6 +578,19 @@ void garantirDNS(const char* host) {
 // Sem isto o ESP32 acha que é 1970 e a legenda sai com horário errado.
 RTC_DATA_ATTR int64_t ultimoNtpEpoch = 0;
 
+// O fuso precisa ser armado em TODO boot, e separado do NTP.
+//
+// Ele morava dentro do sincronizarHora(), depois do atalho que pula a
+// sincronização quando o relógio ainda está fresco. Como o deep sleep reinicia
+// o programa inteiro, a variável TZ não sobrevive ao sono — então, em toda
+// acordada que pulava o NTP (quase todas, já que ele só roda a cada 6h), o
+// localtime voltava a ser UTC e as legendas saíam 3 horas adiantadas. Foi
+// visto num pássaro que chegou às 18h49 com "21h51" escrito na foto.
+void configurarFuso() {
+  setenv("TZ", "<-03>3", 1);   // Brasília, sem horário de verão
+  tzset();
+}
+
 void sincronizarHora() {
   // O relógio do ESP32 segue correndo durante o deep sleep, então uma
   // sincronização vale por horas. Repetir a cada acordada era meio segundo
@@ -588,8 +601,11 @@ void sincronizarHora() {
   }
 
   configTime(0, 0, "a.st1.ntp.br", "pool.ntp.org");
-  setenv("TZ", "<-03>3", 1);   // Brasília, sem horário de verão
-  tzset();
+  // O configTime monta a TZ a partir dos offsets que recebe, e aqui eles são
+  // zero (UTC) de propósito, pra ele não aplicar o fuso duas vezes. Só que com
+  // isso ele DESFAZ o configurarFuso() do boot — por isso o fuso é rearmado
+  // logo depois, e não antes.
+  configurarFuso();
   for (int i = 0; i < 24; i++) {
     time_t agora2 = time(nullptr);
     if (agora2 > 1700000000) {
@@ -877,6 +893,9 @@ void handleTestar() {
 void setup() {
   Serial.begin(115200);
   delay(1000);
+
+  // Antes de qualquer coisa que leia a hora: o fuso não sobrevive ao sono.
+  configurarFuso();
 
   // Depois do deep sleep o pino continua em modo RTC, com o pulldown que o
   // goToSleep() armou pra poder acordar por ext0. Sem devolver ele pro modo
