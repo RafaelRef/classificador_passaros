@@ -268,6 +268,11 @@ Comandos procurarComandos(uint16_t esperaSegundos) {
       continue;
     }
 
+    if (t == "/status" || t.startsWith("/status@")) {
+      achados.pediuStatus = true;
+      continue;
+    }
+
     if (!t.startsWith(PREFIXO_COMANDO)) continue;
 
     String novo = t.substring(strlen(PREFIXO_COMANDO));

@@ -54,12 +54,12 @@
 
 // Piso entre dois avisos quaisquer. Existe só pra não disparar rajada; a
 // contenção de verdade é por espécie, logo abaixo.
-#define SEGUNDOS_ENTRE_AVISOS 30
+#define SEGUNDOS_ENTRE_AVISOS 15
 
 // Quanto tempo segurar um aviso da MESMA espécie. Serve pro caso do bicho que
 // pousou e ficou: ninguém quer 40 fotos do mesmo sabiá parado. Espécie
 // diferente passa na hora, porque aí é notícia.
-#define MINUTOS_ENTRE_AVISOS_MESMA_ESPECIE 10
+#define SEGUNDOS_ENTRE_AVISOS_MESMA_ESPECIE 15
 
 // Depois de um pássaro confirmado, fica acordada com o Wi-Fi no ar por este
 // tempo em vez de dormir. Se veio um, é provável que venha outro, e assim o
@@ -707,6 +707,7 @@ void processarAvistamento(camera_fb_t* fb, bool forcado) {
       (agoraEpoch - ultimaTentativaEpoch) < SEGUNDOS_ENTRE_IDENTIFICACOES) {
     Serial.printf("[auto] identifiquei faz %llds, pulo esta pra não torrar a cota\n",
                   (long long)(agoraEpoch - ultimaTentativaEpoch));
+    resumo::registrarDecisao(resumo::Motivo::POUPANDO_COTA, "", 0.0f);
     return;
   }
   ultimaTentativaEpoch = agoraEpoch;
@@ -809,6 +810,7 @@ void processarAvistamento(camera_fb_t* fb, bool forcado) {
     legenda = montarLegenda(r);
   } else if (confiavel) {
     Serial.printf("[auto] é %s e não é ave, fico quieto\n", r.nomeComum.c_str());
+    resumo::registrarDecisao(resumo::Motivo::NAO_E_AVE, r.nomeComum, r.confianca);
   } else {
 #if AVISAR_SEM_IDENTIFICAR
     avisar = true;
@@ -842,16 +844,22 @@ void processarAvistamento(camera_fb_t* fb, bool forcado) {
   if (!forcado && desdeUltimo < SEGUNDOS_ENTRE_AVISOS) {
     Serial.printf("[auto] avisei faz %llds, piso de %ds entre avisos\n",
                   (long long)desdeUltimo, SEGUNDOS_ENTRE_AVISOS);
+    resumo::registrarDecisao(resumo::Motivo::CEDO_DEMAIS, r.nomeComum, r.confianca);
     return;
   }
   if (!forcado && mesmaEspecie &&
-      desdeUltimo < (int64_t)MINUTOS_ENTRE_AVISOS_MESMA_ESPECIE * 60) {
+      desdeUltimo < (int64_t)SEGUNDOS_ENTRE_AVISOS_MESMA_ESPECIE) {
     Serial.printf("[auto] já avisei %s faz %llds, segurando (espécie diferente passaria)\n",
                   r.nomeComum.c_str(), (long long)desdeUltimo);
+    resumo::registrarDecisao(resumo::Motivo::MESMA_ESPECIE, r.nomeComum, r.confianca);
     return;
   }
 
-  if (enviarFotoComRetry(fb->buf, fb->len, legenda)) {
+  const bool enviou = enviarFotoComRetry(fb->buf, fb->len, legenda);
+  resumo::registrarDecisao(enviou ? resumo::Motivo::ENVIADA
+                                  : resumo::Motivo::FALHOU_ENVIO,
+                           r.nomeComum, r.confianca);
+  if (enviou) {
     ultimoAvisoEpoch = agora;
     if (confiavel && r.ehAve()) {
       ultimaEspecieId = r.taxonId;
@@ -964,6 +972,12 @@ void setup() {
       Serial.println("[telegram] pediram /resumo no grupo");
       enviarMensagemComRetry(resumo::montar());
     }
+    if (pedidos.pediuStatus) {
+      Serial.println("[telegram] pediram /status no grupo");
+      enviarMensagemComRetry(resumo::montarStatus(SEGUNDOS_ENTRE_AVISOS,
+                                                  SEGUNDOS_ENTRE_AVISOS_MESMA_ESPECIE,
+                                                  ultimoAvisoEpoch));
+    }
     if (pedidos.pediuFoto) {
       Serial.println("[telegram] pediram /foto no grupo");
       camera_fb_t* sobDemanda = capturarAgora();
@@ -1046,6 +1060,12 @@ void loop() {
     if (pedidosAcordada.pediuResumo) {
       Serial.println("[telegram] pediram /resumo (estava acordada)");
       enviarMensagemComRetry(resumo::montar());
+    }
+    if (pedidosAcordada.pediuStatus) {
+      Serial.println("[telegram] pediram /status (estava acordada)");
+      enviarMensagemComRetry(resumo::montarStatus(SEGUNDOS_ENTRE_AVISOS,
+                                                  SEGUNDOS_ENTRE_AVISOS_MESMA_ESPECIE,
+                                                  ultimoAvisoEpoch));
     }
     if (pedidosAcordada.pediuFoto) {
       Serial.println("[telegram] pediram /foto (estava acordada)");

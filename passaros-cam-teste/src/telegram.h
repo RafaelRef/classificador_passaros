@@ -27,6 +27,7 @@ struct Comandos {
   bool tokenNovo = false;   // chegou "/token <valor>"
   bool pediuFoto = false;   // chegou "/foto"
   bool pediuResumo = false; // chegou "/resumo"
+  bool pediuStatus = false; // chegou "/status"
 };
 
 // Lê o grupo e devolve o que foi pedido. Só obedece mensagens vindas do

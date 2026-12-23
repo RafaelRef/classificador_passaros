@@ -81,6 +81,89 @@ void registrar(int taxonId, const String& nomeComum) {
   r_quantas++;
 }
 
+RTC_DATA_ATTR Motivo  r_motivo = Motivo::NENHUMA;
+RTC_DATA_ATTR int64_t r_decisaoEm = 0;
+RTC_DATA_ATTR char    r_decisaoEspecie[TAM_NOME] = {0};
+RTC_DATA_ATTR float   r_decisaoConfianca = 0.0f;
+
+namespace {
+
+String haQuantoTempo(int64_t epoch, time_t agora) {
+  if (epoch <= 0) return String();
+  const int64_t s = (int64_t)agora - epoch;
+  if (s < 60) return "há " + String((int)s) + "s";
+  if (s < 3600) return "há " + String((int)(s / 60)) + " min";
+  return "há " + String((int)(s / 3600)) + "h";
+}
+
+}  // namespace
+
+void registrarDecisao(Motivo m, const String& especie, float confianca) {
+  const time_t agora = time(nullptr);
+  r_motivo = m;
+  r_decisaoEm = relogioConfere(agora) ? (int64_t)agora : 0;
+  r_decisaoConfianca = confianca;
+  snprintf(r_decisaoEspecie, TAM_NOME, "%s", especie.c_str());
+}
+
+String montarStatus(int segEntreAvisos, int segMesmaEspecie, int64_t ultimoAvisoEpoch) {
+  const time_t agora = time(nullptr);
+  String t = "🔎 Estado da câmera";
+
+  if (r_motivo == Motivo::NENHUMA) {
+    t += "\n\nAinda não analisei nada desde que fui ligada.";
+    return t;
+  }
+
+  t += "\n\nÚltima vez que algo se mexeu: " + haQuantoTempo(r_decisaoEm, agora);
+  if (r_decisaoEspecie[0] != '\0') {
+    t += "\n   Achei que era: " + String(r_decisaoEspecie);
+    if (r_decisaoConfianca > 0.0f) {
+      t += " (" + String((int)roundf(r_decisaoConfianca * 100)) + "%)";
+    }
+  }
+
+  t += "\n   ";
+  switch (r_motivo) {
+    case Motivo::ENVIADA:
+      t += "✅ Mandei a foto aqui no grupo.";
+      break;
+    case Motivo::NAO_E_AVE:
+      t += "🤫 Fiquei quieta: reconheci com confiança e não é ave. "
+           "É de propósito, pra não encher o grupo quando passa gente ou gato.";
+      break;
+    case Motivo::CEDO_DEMAIS:
+      t += "⏳ Fiquei quieta: avisei faz menos de " + String(segEntreAvisos) + "s.";
+      break;
+    case Motivo::MESMA_ESPECIE:
+      t += "⏳ Fiquei quieta: era a mesma espécie do aviso anterior, e o "
+           "intervalo pra repetir é de " + String(segMesmaEspecie) + "s.";
+      break;
+    case Motivo::POUPANDO_COTA:
+      t += "💤 Nem cheguei a perguntar a espécie: tem um intervalo mínimo "
+           "entre consultas, pra não estourar a cota diária do iNaturalist.";
+      break;
+    case Motivo::FALHOU_ENVIO:
+      t += "⚠️ Tentei mandar e o envio falhou, mesmo depois de 3 tentativas.";
+      break;
+    default:
+      t += "(motivo desconhecido)";
+      break;
+  }
+
+  if (ultimoAvisoEpoch > 0 && relogioConfere(agora)) {
+    t += "\n\nÚltimo aviso enviado: " + haQuantoTempo(ultimoAvisoEpoch, agora);
+    const int64_t desde = (int64_t)agora - ultimoAvisoEpoch;
+    if (desde < segEntreAvisos) {
+      t += "\nPróximo liberado em: " + String((int)(segEntreAvisos - desde)) + "s";
+    } else {
+      t += "\nPróximo aviso: liberado";
+    }
+  }
+
+  return t;
+}
+
 String montar() {
   const time_t agora = time(nullptr);
   if (!relogioConfere(agora)) {
